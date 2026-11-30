@@ -150,6 +150,10 @@ fn discount_scopes_do_not_fall_back_and_reject_bad_input() {
     });
 }
 
+fn above_i64() -> u64 {
+    u64::try_from(i64::MAX).expect("max") + 1
+}
+
 fn prices(currency: Currency, input: u64, cached: u64, output: u64) -> TokenPrices {
     let money = |minor_units| Money {
         currency,
@@ -219,6 +223,13 @@ fn selling_follows_time_and_rejects_bad_input() {
                 .await,
             "none",
         );
+    });
+}
+
+#[test]
+fn selling_rejections_do_not_write() {
+    block(async {
+        let store = fresh().await;
         let mut empty_id = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
         empty_id.id = SellingPriceVersionId(String::new());
         let mut empty_channel = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
@@ -239,20 +250,54 @@ fn selling_follows_time_and_rejects_bad_input() {
             &store,
             "selling_price_versions",
             vec![
-                ("empty", store.insert_selling(empty_id).await),
-                ("empty", store.insert_selling(empty_channel).await),
-                ("empty", store.insert_selling(empty_model).await),
-                ("empty", store.insert_selling(empty_official).await),
-                ("nul", store.insert_selling(nul_discount).await),
-                ("mixed", store.insert_selling(mixed).await),
-                ("clock", store.insert_selling(clock).await),
-                ("minor", store.insert_selling(minor).await),
+                (
+                    "empty",
+                    Box::new(|store| Box::pin(async move { store.insert_selling(empty_id).await })),
+                ),
+                (
+                    "empty",
+                    Box::new(|store| {
+                        Box::pin(async move { store.insert_selling(empty_channel).await })
+                    }),
+                ),
+                (
+                    "empty",
+                    Box::new(|store| {
+                        Box::pin(async move { store.insert_selling(empty_model).await })
+                    }),
+                ),
+                (
+                    "empty",
+                    Box::new(|store| {
+                        Box::pin(async move { store.insert_selling(empty_official).await })
+                    }),
+                ),
+                (
+                    "nul",
+                    Box::new(|store| {
+                        Box::pin(async move { store.insert_selling(nul_discount).await })
+                    }),
+                ),
+                (
+                    "mixed",
+                    Box::new(|store| Box::pin(async move { store.insert_selling(mixed).await })),
+                ),
+                (
+                    "clock",
+                    Box::new(|store| Box::pin(async move { store.insert_selling(clock).await })),
+                ),
+                (
+                    "minor",
+                    Box::new(|store| Box::pin(async move { store.insert_selling(minor).await })),
+                ),
             ],
         )
         .await;
+        let row = selling("s-100", 100, prices(Currency::Usd, 1, 0, 1));
+        store.insert_selling(row.clone()).await.expect("row");
         expect_code(
             store
-                .selling_at(&channel, &model, UnixMillis(u64::MAX))
+                .selling_at(&row.channel, &row.model, UnixMillis(u64::MAX))
                 .await,
             "none",
         );
