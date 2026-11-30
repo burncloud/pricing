@@ -1,8 +1,11 @@
+use std::future::Future;
+
 use billing::errors::{PriceVersionError, PriceVersionRejection};
 use billing::model::{
     DiscountRatio, DiscountScope, DiscountVersion, DiscountVersionId, OfficialPriceVersion,
-    OfficialPriceVersionId, TokenPrices, VersionOrigin,
+    OfficialPriceVersionId, SellingPriceVersion, SellingPriceVersionId, TokenPrices, VersionOrigin,
 };
+use billing::ports::PriceVersions;
 use kernel::model::{ChannelId, Currency, ModelId, Money, PlatformId, UnixMillis};
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::{Row, SqlSafeStr};
@@ -13,6 +16,8 @@ pub(crate) const OFFICIAL_ID: &str = "official_price_versions_pkey";
 pub(crate) const OFFICIAL_AT: &str = "official_price_versions_effective_key";
 pub(crate) const DISCOUNT_ID: &str = "discount_versions_pkey";
 pub(crate) const DISCOUNT_AT: &str = "discount_versions_effective_key";
+pub(crate) const SELLING_ID: &str = "selling_price_versions_pkey";
+pub(crate) const SELLING_AT: &str = "selling_price_versions_effective_key";
 
 const INSERT_OFFICIAL: &str = "INSERT INTO official_price_versions (id, platform, model, input_currency, input_minor, cached_input_currency, cached_input_minor, output_currency, output_minor, effective_at, origin) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)";
 const SELECT_OFFICIAL: &str = "SELECT id, platform, model, input_currency, input_minor, cached_input_currency, cached_input_minor, output_currency, output_minor, effective_at, origin FROM official_price_versions WHERE platform = $1 AND model = $2 AND effective_at <= $3 ORDER BY effective_at DESC LIMIT 1";
@@ -25,6 +30,19 @@ const SELECT_DISCOUNT: &str = concat!(
     "SELECT id, channel, scope_kind, scope_model, numerator, denominator, ",
     "effective_at, origin FROM discount_versions WHERE channel = $1 ",
     "AND scope_kind = $2 AND scope_model = $3 AND effective_at <= $4 ",
+    "ORDER BY effective_at DESC LIMIT 1",
+);
+const INSERT_SELLING: &str = concat!(
+    "INSERT INTO selling_price_versions (id, channel, model, input_currency, ",
+    "input_minor, cached_input_currency, cached_input_minor, output_currency, ",
+    "output_minor, effective_at, official, discount) ",
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+);
+const SELECT_SELLING: &str = concat!(
+    "SELECT id, channel, model, input_currency, input_minor, ",
+    "cached_input_currency, cached_input_minor, output_currency, output_minor, ",
+    "effective_at, official, discount FROM selling_price_versions ",
+    "WHERE channel = $1 AND model = $2 AND effective_at <= $3 ",
     "ORDER BY effective_at DESC LIMIT 1",
 );
 
@@ -60,6 +78,7 @@ impl PostgresPriceVersions {
                 "discount",
                 include_str!("../migrations/0002_discount.sql"),
             ),
+            migration(3, "selling", include_str!("../migrations/0003_selling.sql")),
         ]);
         migrator.dangerous_set_table_name(MIGRATIONS_TABLE);
         migrator
@@ -185,6 +204,127 @@ impl PostgresPriceVersions {
             .transpose()
             .map_err(PriceVersionError::Storage)?
             .ok_or_else(missing)
+    }
+
+    /// 插入一条售价版本。官网价和折扣只存版本 ID，不要求那两张表里已有对应行。
+    ///
+    /// # Errors
+    ///
+    /// 同一渠道、同一模型、同一 `effective_at` 返回 `PriceVersionError::Rejected`（`PriceVersionRejection::DuplicateEffectiveAt`）。版本 ID 重复、空字符串、`NUL`、币种不一致、纳单位或 `effective_at` 超出 `BIGINT`、数据库失败都返回 `PriceVersionError::Storage`，分别是 `StoreError::DuplicateId`、`Empty`、`Nul`、`MixedCurrency`、`MinorOutOfRange`、`ClockOutOfRange`、`Database`。
+    pub async fn insert_selling(
+        &self,
+        version: SellingPriceVersion,
+    ) -> Result<(), PriceVersionError<StoreError>> {
+        let bound = prepare_selling(&version)?;
+        sqlx::query(INSERT_SELLING)
+            .bind(version.id.0.as_str())
+            .bind(version.channel.0.as_str())
+            .bind(version.model.0.as_str())
+            .bind(bound.prices.code)
+            .bind(bound.prices.input)
+            .bind(bound.prices.code)
+            .bind(bound.prices.cached)
+            .bind(bound.prices.code)
+            .bind(bound.prices.output)
+            .bind(bound.effective_at)
+            .bind(version.official.0.as_str())
+            .bind(version.discount.0.as_str())
+            .execute(&self.pool)
+            .await
+            .map_err(|error| map_insert(error, SELLING_ID, SELLING_AT))?;
+        Ok(())
+    }
+
+    /// 查询当时生效的售价。
+    ///
+    /// # Errors
+    ///
+    /// 没有当时生效的版本，查询时刻大于 `i64::MAX`，或两个查询键都无效时，返回 `PriceVersionError::Rejected`（`PriceVersionRejection::NoEffectiveVersion`）。只有一个查询键为空时返回 `StoreError::Empty`。读到空文本时返回 `StoreError::Corrupt`。数据库失败返回 `StoreError::Database`。
+    pub async fn selling_at(
+        &self,
+        channel: &ChannelId,
+        model: &ModelId,
+        at: UnixMillis,
+    ) -> Result<SellingPriceVersion, PriceVersionError<StoreError>> {
+        query_keys(&[&channel.0, &model.0])?;
+        let row = sqlx::query(SELECT_SELLING)
+            .bind(channel.0.as_str())
+            .bind(model.0.as_str())
+            .bind(query_clock(at)?)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage)?;
+        row.as_ref()
+            .map(read_selling)
+            .transpose()
+            .map_err(PriceVersionError::Storage)?
+            .ok_or_else(missing)
+    }
+}
+
+impl PriceVersions for PostgresPriceVersions {
+    type Error = StoreError;
+
+    fn insert_official(
+        &self,
+        version: OfficialPriceVersion,
+    ) -> impl Future<Output = Result<(), PriceVersionError<Self::Error>>> + Send {
+        let store = self.clone();
+        async move { store.insert_official(version).await }
+    }
+
+    fn official_at(
+        &self,
+        platform: &PlatformId,
+        model: &ModelId,
+        at: UnixMillis,
+    ) -> impl Future<Output = Result<OfficialPriceVersion, PriceVersionError<Self::Error>>> + Send
+    {
+        let store = self.clone();
+        let platform = platform.clone();
+        let model = model.clone();
+        async move { store.official_at(&platform, &model, at).await }
+    }
+
+    fn insert_discount(
+        &self,
+        version: DiscountVersion,
+    ) -> impl Future<Output = Result<(), PriceVersionError<Self::Error>>> + Send {
+        let store = self.clone();
+        async move { store.insert_discount(version).await }
+    }
+
+    fn discount_at(
+        &self,
+        channel: &ChannelId,
+        scope: &DiscountScope,
+        at: UnixMillis,
+    ) -> impl Future<Output = Result<DiscountVersion, PriceVersionError<Self::Error>>> + Send {
+        let store = self.clone();
+        let channel = channel.clone();
+        let scope = scope.clone();
+        async move { store.discount_at(&channel, &scope, at).await }
+    }
+
+    fn insert_selling(
+        &self,
+        version: SellingPriceVersion,
+    ) -> impl Future<Output = Result<(), PriceVersionError<Self::Error>>> + Send {
+        let store = self.clone();
+        async move { store.insert_selling(version).await }
+    }
+
+    fn selling_at(
+        &self,
+        channel: &ChannelId,
+        model: &ModelId,
+        at: UnixMillis,
+    ) -> impl Future<Output = Result<SellingPriceVersion, PriceVersionError<Self::Error>>> + Send
+    {
+        let store = self.clone();
+        let channel = channel.clone();
+        let model = model.clone();
+        async move { store.selling_at(&channel, &model, at).await }
     }
 }
 
@@ -469,5 +609,34 @@ fn read_discount(row: &sqlx::postgres::PgRow) -> Result<DiscountVersion, StoreEr
         ratio: read_ratio(i64_cell(row, "numerator")?, i64_cell(row, "denominator")?)?,
         effective_at: read_clock(i64_cell(row, "effective_at")?)?,
         origin: VersionOrigin(text_required(row, "origin")?),
+    })
+}
+
+fn prepare_selling(
+    version: &SellingPriceVersion,
+) -> Result<TimedPrices, PriceVersionError<StoreError>> {
+    texts(&[
+        &version.id.0,
+        &version.channel.0,
+        &version.model.0,
+        &version.official.0,
+        &version.discount.0,
+    ])
+    .map_err(PriceVersionError::Storage)?;
+    Ok(TimedPrices {
+        prices: bind_prices(version.prices).map_err(PriceVersionError::Storage)?,
+        effective_at: clock(version.effective_at).map_err(PriceVersionError::Storage)?,
+    })
+}
+
+fn read_selling(row: &sqlx::postgres::PgRow) -> Result<SellingPriceVersion, StoreError> {
+    Ok(SellingPriceVersion {
+        id: SellingPriceVersionId(text_required(row, "id")?),
+        channel: ChannelId(text_required(row, "channel")?),
+        model: ModelId(text_required(row, "model")?),
+        prices: read_prices(row)?,
+        effective_at: read_clock(i64_cell(row, "effective_at")?)?,
+        official: OfficialPriceVersionId(text_required(row, "official")?),
+        discount: DiscountVersionId(text_required(row, "discount")?),
     })
 }
