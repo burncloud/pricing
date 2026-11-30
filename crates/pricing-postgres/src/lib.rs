@@ -1,7 +1,12 @@
-//! 价格版本的 Postgres 存储。这一层只存官网价：只插入，按时刻查询当时生效的版本。
+//! 价格版本的 Postgres 存储。官网价和渠道折扣只插入，按时刻查询当时生效的版本。
 
 mod error;
 mod store;
+
+#[cfg(test)]
+mod testdb;
+#[cfg(test)]
+mod tests;
 
 pub use error::StoreError;
 pub use store::PostgresPriceVersions;
