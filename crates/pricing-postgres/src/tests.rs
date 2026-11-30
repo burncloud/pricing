@@ -659,3 +659,368 @@ fn official_constraint_names_and_one_concurrent_winner() {
         assert_eq!(count(race.pool(), "official_price_versions").await, 1);
     });
 }
+
+async fn rejected(pool: &sqlx::PgPool, table: &str, sql: &str) {
+    let error = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+        .execute(pool)
+        .await
+        .expect_err("mutation");
+    let sqlx::Error::Database(db) = error else {
+        panic!("database");
+    };
+    assert_eq!(db.code().as_deref(), Some("P0001"));
+    assert!(db.message().contains(table), "{}", db.message());
+}
+
+async fn reject_table(pool: &sqlx::PgPool, table: &str, id: &str) {
+    rejected(
+        pool,
+        table,
+        &format!("UPDATE {table} SET id = id WHERE id = '{id}'"),
+    )
+    .await;
+    rejected(
+        pool,
+        table,
+        &format!("DELETE FROM {table} WHERE id = '{id}'"),
+    )
+    .await;
+    rejected(pool, table, &format!("TRUNCATE {table}")).await;
+}
+
+fn plan(
+    run: impl FnOnce(PostgresPriceVersions) -> Rejection + 'static,
+) -> Box<dyn FnOnce(PostgresPriceVersions) -> Rejection> {
+    Box::new(run)
+}
+
+#[test]
+fn timelines_include_exact_later_and_backfill() {
+    block(async {
+        let store = fresh().await;
+        let early = official("o-100", 100, prices(Currency::Usd, 1, 2, 3));
+        let (platform, model) = (early.platform.clone(), early.model.clone());
+        store.insert_official(early.clone()).await.expect("early");
+        assert_eq!(
+            store
+                .official_at(&platform, &model, UnixMillis(100))
+                .await
+                .expect("100"),
+            early
+        );
+        let later = official("o-200", 200, prices(Currency::Cny, 4, 0, 5));
+        store.insert_official(later.clone()).await.expect("later");
+        assert_eq!(
+            store
+                .official_at(&platform, &model, UnixMillis(10_000))
+                .await
+                .expect("future"),
+            later
+        );
+        let back = official("o-50", 50, prices(Currency::Usd, 6, 0, 7));
+        store.insert_official(back.clone()).await.expect("back");
+        assert_eq!(
+            store
+                .official_at(&platform, &model, UnixMillis(50))
+                .await
+                .expect("50"),
+            back
+        );
+        assert_eq!(
+            store
+                .official_at(&platform, &model, UnixMillis(200))
+                .await
+                .expect("kept"),
+            later
+        );
+    });
+}
+
+#[test]
+fn discount_and_selling_timelines() {
+    block(async {
+        let store = fresh().await;
+        let scope = DiscountScope::Model(ModelId("gpt-4o-mini".into()));
+        let d_early = discount("d-100", scope.clone(), 100, 9);
+        let channel = d_early.channel.clone();
+        store.insert_discount(d_early.clone()).await.expect("d");
+        assert_eq!(
+            store
+                .discount_at(&channel, &scope, UnixMillis(100))
+                .await
+                .expect("d100"),
+            d_early
+        );
+        expect_code(
+            store.discount_at(&channel, &scope, UnixMillis(99)).await,
+            "none",
+        );
+        assert_eq!(
+            store
+                .discount_at(&channel, &scope, UnixMillis(150))
+                .await
+                .expect("d150"),
+            d_early
+        );
+        let d_later = discount("d-200", scope.clone(), 200, 6);
+        store
+            .insert_discount(d_later.clone())
+            .await
+            .expect("d later");
+        assert_eq!(
+            store
+                .discount_at(&channel, &scope, UnixMillis(10_000))
+                .await
+                .expect("d future"),
+            d_later
+        );
+        let d_back = discount("d-50", scope.clone(), 50, 7);
+        store.insert_discount(d_back.clone()).await.expect("d back");
+        assert_eq!(
+            store
+                .discount_at(&channel, &scope, UnixMillis(50))
+                .await
+                .expect("d50"),
+            d_back
+        );
+        let sold = selling("s-100", 100, prices(Currency::Usd, 1, 0, 2));
+        store.insert_selling(sold.clone()).await.expect("sold");
+        assert_eq!(
+            store
+                .selling_at(&sold.channel, &sold.model, UnixMillis(100))
+                .await
+                .expect("s100"),
+            sold
+        );
+        let sold_later = selling("s-200", 200, prices(Currency::Cny, 3, 0, 4));
+        store
+            .insert_selling(sold_later.clone())
+            .await
+            .expect("sold later");
+        assert_eq!(
+            store
+                .selling_at(&sold.channel, &sold.model, UnixMillis(10_000))
+                .await
+                .expect("s future"),
+            sold_later
+        );
+        let sold_back = selling("s-50", 50, prices(Currency::Usd, 8, 0, 9));
+        store
+            .insert_selling(sold_back.clone())
+            .await
+            .expect("sold back");
+        assert_eq!(
+            store
+                .selling_at(&sold.channel, &sold.model, UnixMillis(50))
+                .await
+                .expect("s50"),
+            sold_back
+        );
+        assert_eq!(
+            store
+                .selling_at(&sold.channel, &sold.model, UnixMillis(200))
+                .await
+                .expect("s kept"),
+            sold_later
+        );
+    });
+}
+
+#[test]
+fn duplicate_keys_keep_each_original_row() {
+    block(async {
+        let store = fresh().await;
+        let row = official("o-100", 100, prices(Currency::Usd, 1, 2, 3));
+        store.insert_official(row.clone()).await.expect("official");
+        let mut same_time = row.clone();
+        same_time.id = OfficialPriceVersionId("o-other".into());
+        expect_code(store.insert_official(same_time).await, "duplicate");
+        let mut same_id = row.clone();
+        same_id.effective_at = UnixMillis(180);
+        expect_code(store.insert_official(same_id).await, "id");
+        assert_eq!(
+            store
+                .official_at(&row.platform, &row.model, UnixMillis(100))
+                .await
+                .expect("o"),
+            row
+        );
+        let scope = DiscountScope::Model(ModelId("gpt-4o-mini".into()));
+        let discount_row = discount("d-100", scope.clone(), 100, 9);
+        store
+            .insert_discount(discount_row.clone())
+            .await
+            .expect("discount");
+        let mut discount_time = discount_row.clone();
+        discount_time.id = DiscountVersionId("d-other".into());
+        expect_code(store.insert_discount(discount_time).await, "duplicate");
+        let mut discount_id = discount_row.clone();
+        discount_id.effective_at = UnixMillis(180);
+        expect_code(store.insert_discount(discount_id).await, "id");
+        assert_eq!(
+            store
+                .discount_at(&discount_row.channel, &scope, UnixMillis(100))
+                .await
+                .expect("d"),
+            discount_row
+        );
+        let sold = selling("s-100", 100, prices(Currency::Usd, 1, 0, 2));
+        store.insert_selling(sold.clone()).await.expect("selling");
+        let mut sold_time = sold.clone();
+        sold_time.id = SellingPriceVersionId("s-other".into());
+        expect_code(store.insert_selling(sold_time).await, "duplicate");
+        let mut sold_id = sold.clone();
+        sold_id.effective_at = UnixMillis(180);
+        expect_code(store.insert_selling(sold_id).await, "id");
+        assert_eq!(
+            store
+                .selling_at(&sold.channel, &sold.model, UnixMillis(100))
+                .await
+                .expect("s"),
+            sold
+        );
+    });
+}
+
+#[test]
+fn mutations_on_all_tables_are_rejected() {
+    block(async {
+        let store = fresh().await;
+        let row = official("o-100", 100, prices(Currency::Usd, 1, 2, 3));
+        store.insert_official(row.clone()).await.expect("official");
+        reject_table(store.pool(), "official_price_versions", "o-100").await;
+        assert_eq!(
+            store
+                .official_at(&row.platform, &row.model, UnixMillis(100))
+                .await
+                .expect("o"),
+            row
+        );
+        let scope = DiscountScope::Channel;
+        let discount_row = discount("d-100", scope.clone(), 100, 8);
+        store
+            .insert_discount(discount_row.clone())
+            .await
+            .expect("discount");
+        reject_table(store.pool(), "discount_versions", "d-100").await;
+        assert_eq!(
+            store
+                .discount_at(&discount_row.channel, &scope, UnixMillis(100))
+                .await
+                .expect("d"),
+            discount_row
+        );
+        let sold = selling("s-100", 100, prices(Currency::Cny, 1, 0, 2));
+        store.insert_selling(sold.clone()).await.expect("selling");
+        reject_table(store.pool(), "selling_price_versions", "s-100").await;
+        assert_eq!(
+            store
+                .selling_at(&sold.channel, &sold.model, UnixMillis(100))
+                .await
+                .expect("s"),
+            sold
+        );
+    });
+}
+
+#[test]
+fn nul_mixed_currency_and_single_nul_key() {
+    block(async {
+        let store = fresh().await;
+        let row = official("o-100", 100, prices(Currency::Usd, 1, 2, 3));
+        store.insert_official(row.clone()).await.expect("official");
+        let mut nul_id = official("o", 1, prices(Currency::Usd, 1, 0, 1));
+        nul_id.id = OfficialPriceVersionId("a\0".into());
+        let mut mixed = official("o", 1, prices(Currency::Usd, 1, 0, 1));
+        mixed.prices.output.currency = Currency::Cny;
+        let mut nul_channel = discount("d", DiscountScope::Channel, 1, 1);
+        nul_channel.channel = ChannelId("q\0".into());
+        drive_rejections(
+            &store,
+            "official_price_versions",
+            vec![
+                (
+                    "nul",
+                    plan(|store| Box::pin(async move { store.insert_official(nul_id).await })),
+                ),
+                (
+                    "mixed",
+                    plan(|store| Box::pin(async move { store.insert_official(mixed).await })),
+                ),
+            ],
+        )
+        .await;
+        drive_rejections(
+            &store,
+            "discount_versions",
+            vec![(
+                "nul",
+                plan(|store| Box::pin(async move { store.insert_discount(nul_channel).await })),
+            )],
+        )
+        .await;
+        expect_code(
+            store
+                .official_at(&PlatformId("open\0ai".into()), &row.model, UnixMillis(100))
+                .await,
+            "none",
+        );
+        expect_code(
+            store
+                .selling_at(&ChannelId("qi\0".into()), &row.model, UnixMillis(100))
+                .await,
+            "none",
+        );
+        expect_code(
+            store
+                .discount_at(
+                    &ChannelId("qi\0".into()),
+                    &DiscountScope::Model(ModelId("gpt-4o-mini".into())),
+                    UnixMillis(100),
+                )
+                .await,
+            "none",
+        );
+    });
+}
+
+#[test]
+fn corrupt_currency_is_not_a_price() {
+    block(async {
+        let store = fresh().await;
+        let row = official("o-100", 100, prices(Currency::Usd, 1, 2, 3));
+        store.insert_official(row.clone()).await.expect("insert");
+        for sql in [
+            [
+                "ALTER TABLE official_price_versions ",
+                "DISABLE TRIGGER official_price_versions_reject_update",
+            ]
+            .concat(),
+            [
+                "ALTER TABLE official_price_versions ",
+                "DROP CONSTRAINT official_price_versions_input_currency_check",
+            ]
+            .concat(),
+            [
+                "ALTER TABLE official_price_versions ",
+                "DROP CONSTRAINT official_price_versions_currency_same_check",
+            ]
+            .concat(),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(store.pool())
+                .await
+                .expect("alter");
+        }
+        sqlx::query("UPDATE official_price_versions SET input_currency = 'EUR' WHERE id = 'o-100'")
+            .execute(store.pool())
+            .await
+            .expect("eur");
+        expect_code(
+            store
+                .official_at(&row.platform, &row.model, UnixMillis(100))
+                .await,
+            "corrupt",
+        );
+    });
+}
