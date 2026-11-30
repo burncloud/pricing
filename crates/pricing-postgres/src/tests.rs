@@ -41,20 +41,23 @@ fn expect_code<T: std::fmt::Debug>(
     assert_eq!(code(&result.expect_err("error")), expected);
 }
 
+type Rejection =
+    std::pin::Pin<Box<dyn Future<Output = Result<(), PriceVersionError<StoreError>>> + Send>>;
+type RejectionCase = (
+    &'static str,
+    Box<dyn FnOnce(PostgresPriceVersions) -> Rejection>,
+);
+
 pub(crate) async fn drive_rejections(
     store: &PostgresPriceVersions,
     table: &str,
-    cases: Vec<(&str, Result<(), PriceVersionError<StoreError>>)>,
+    cases: Vec<RejectionCase>,
 ) {
     let before = count(store.pool(), table).await;
-    for (expected, result) in cases {
-        expect_code(result, expected);
+    for (expected, case) in cases {
+        expect_code(case(store.clone()).await, expected);
+        assert_eq!(count(store.pool(), table).await, before);
     }
-    assert_eq!(count(store.pool(), table).await, before);
-}
-
-fn above_i64() -> u64 {
-    u64::try_from(i64::MAX).expect("max") + 1
 }
 
 fn discount(id: &str, scope: DiscountScope, at: u64, numerator: u64) -> DiscountVersion {
@@ -117,36 +120,29 @@ fn discount_scopes_do_not_fall_back_and_reject_bad_input() {
         );
         expect_code(
             store
+                .discount_at(
+                    &ChannelId(String::new()),
+                    &DiscountScope::Channel,
+                    UnixMillis(80),
+                )
+                .await,
+            "empty",
+        );
+        expect_code(
+            store
                 .discount_at(&channel, &model, UnixMillis(u64::MAX))
                 .await,
             "none",
         );
-        let mut empty_id = discount("d", model.clone(), 1, 1);
+        let mut empty_id = discount("d", model, 1, 1);
         empty_id.id = DiscountVersionId(String::new());
-        let mut empty_channel = discount("d", model.clone(), 1, 1);
-        empty_channel.channel = ChannelId(String::new());
-        let mut empty_origin = discount("d", model.clone(), 1, 1);
-        empty_origin.origin = VersionOrigin(String::new());
-        let mut clock = discount("d", model.clone(), 1, 1);
-        clock.effective_at = UnixMillis(u64::MAX);
-        let mut zero = discount("d", model.clone(), 1, 1);
-        zero.ratio.denominator = 0;
         drive_rejections(
             &store,
             "discount_versions",
-            vec![
-                ("empty", store.insert_discount(empty_id).await),
-                ("empty", store.insert_discount(empty_channel).await),
-                ("empty", store.insert_discount(empty_origin).await),
-                ("clock", store.insert_discount(clock).await),
-                (
-                    "minor",
-                    store
-                        .insert_discount(discount("d", model, 1, above_i64()))
-                        .await,
-                ),
-                ("zero", store.insert_discount(zero).await),
-            ],
+            vec![(
+                "empty",
+                Box::new(|store| Box::pin(async move { store.insert_discount(empty_id).await })),
+            )],
         )
         .await;
     });

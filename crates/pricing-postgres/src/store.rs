@@ -151,7 +151,7 @@ impl PostgresPriceVersions {
     ///
     /// # Errors
     ///
-    /// 没有当时生效的版本，查询时刻大于 `i64::MAX`，或查询键都无效时，返回 `PriceVersionError::Rejected`（`PriceVersionRejection::NoEffectiveVersion`）。只有渠道为空且模型范围有效时返回 `StoreError::Empty`。读到空文本或不合规范围时返回 `StoreError::Corrupt`。数据库失败返回 `StoreError::Database`。
+    /// 先校验查询键，再校验时刻。`Channel` 只有渠道一个键：渠道为空返回 `StoreError::Empty`，渠道含 `NUL` 返回 `NoEffectiveVersion`。`Model` 有两个键：两个都无效返回 `NoEffectiveVersion`；只有渠道为空且模型有效返回 `StoreError::Empty`；只有一个键含 `NUL`、另一个有效返回 `NoEffectiveVersion`。键都有效但没有当时的版本，或时刻大于 `i64::MAX`，也返回 `NoEffectiveVersion`。读到空文本或不合规范围时返回 `StoreError::Corrupt`。数据库失败返回 `StoreError::Database`。
     pub async fn discount_at(
         &self,
         channel: &ChannelId,
