@@ -84,6 +84,21 @@ async fn fresh() -> PostgresPriceVersions {
     store
 }
 
+async fn columns(pool: &sqlx::PgPool, table: &str) -> String {
+    let query = [
+        "SELECT column_name FROM information_schema.columns ",
+        "WHERE table_schema = current_schema() AND table_name = $1 ",
+        "ORDER BY column_name",
+    ]
+    .concat();
+    let names: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .bind(table)
+        .fetch_all(pool)
+        .await
+        .expect("columns");
+    names.join(",")
+}
+
 async fn count(pool: &sqlx::PgPool, table: &str) -> i64 {
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*)::bigint FROM {table}"
@@ -323,57 +338,61 @@ async fn scalar(pool: &sqlx::PgPool, sql: &str) -> String {
         .join("|")
 }
 
-async fn seed_fake_migrations(pool: &sqlx::PgPool) {
-    for table in [
-        "_sqlx_migrations",
-        "_supply_sqlx_migrations",
-        "_channel_registry_sqlx_migrations",
-    ] {
-        let create = [
-            format!("CREATE TABLE {table} (version BIGINT PRIMARY KEY, "),
-            "description TEXT NOT NULL, ".to_owned(),
-            "installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), ".to_owned(),
-            "success BOOLEAN NOT NULL, checksum BYTEA NOT NULL, ".to_owned(),
-            "execution_time BIGINT NOT NULL)".to_owned(),
-        ]
-        .concat();
-        let insert = [
-            format!("INSERT INTO {table} "),
-            "(version, description, success, checksum, execution_time) ".to_owned(),
-            "VALUES (1, 'occupied', true, $1, 7)".to_owned(),
-        ]
-        .concat();
-        sqlx::query(sqlx::AssertSqlSafe(create))
-            .execute(pool)
-            .await
-            .expect("fake");
-        sqlx::query(sqlx::AssertSqlSafe(insert))
-            .bind(vec![0xdeu8, 0xad])
-            .execute(pool)
-            .await
-            .expect("row");
-    }
-}
-
 #[test]
 fn official_versions_follow_time_and_reject_mutation() {
     block(async {
         let pool = crate::testdb::schema_pool(&crate::testdb::database_url()).await;
         let store = PostgresPriceVersions::new(pool);
-        seed_fake_migrations(store.pool()).await;
+        for table in [
+            "_sqlx_migrations",
+            "_supply_sqlx_migrations",
+            "_channel_registry_sqlx_migrations",
+        ] {
+            let create = [
+                format!("CREATE TABLE {table} (version BIGINT PRIMARY KEY, "),
+                "description TEXT NOT NULL, installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), "
+                    .to_owned(),
+                "success BOOLEAN NOT NULL, checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL)"
+                    .to_owned(),
+            ]
+            .concat();
+            let insert = format!(
+                "INSERT INTO {table} (version, description, success, checksum, execution_time) \
+                 VALUES (1, 'occupied', true, $1, 7)"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(create))
+                .execute(store.pool())
+                .await
+                .expect("fake");
+            sqlx::query(sqlx::AssertSqlSafe(insert))
+                .bind(vec![0xdeu8, 0xad])
+                .execute(store.pool())
+                .await
+                .expect("row");
+        }
         let shot = [
-            "SELECT version::text || ',' || description || ',' || success::text ",
-            "|| ',' || encode(checksum, 'hex') || ',' || execution_time::text FROM ",
+            "SELECT version::text || ',' || description || ',' || success::text || ',' ",
+            "|| encode(checksum, 'hex') || ',' || execution_time::text FROM ",
         ]
         .concat();
-        let before = scalar(store.pool(), &format!("{shot}_sqlx_migrations")).await;
+        let tables = [
+            "_sqlx_migrations",
+            "_supply_sqlx_migrations",
+            "_channel_registry_sqlx_migrations",
+        ];
+        let mut before = Vec::new();
+        for table in tables {
+            before.push(scalar(store.pool(), &format!("{shot}{table}")).await);
+        }
         store.migrate().await.expect("migrate");
         store.migrate().await.expect("again");
         assert_eq!(MIGRATIONS_TABLE, "_pricing_sqlx_migrations");
-        assert_eq!(
-            before,
-            scalar(store.pool(), &format!("{shot}_sqlx_migrations")).await
-        );
+        for (table, earlier) in tables.into_iter().zip(before) {
+            assert_eq!(
+                earlier,
+                scalar(store.pool(), &format!("{shot}{table}")).await
+            );
+        }
         assert_eq!(
             scalar(
                 store.pool(),
@@ -387,19 +406,34 @@ fn official_versions_follow_time_and_reject_mutation() {
             "1,official|2,discount|3,selling"
         );
         assert_eq!(
-            scalar(
-                store.pool(),
-                &[
-                    "SELECT string_agg(DISTINCT data_type, ',' ORDER BY data_type) ",
-                    "FROM information_schema.columns ",
-                    "WHERE table_schema = current_schema() ",
-                    "AND table_name = 'official_price_versions'",
-                ]
-                .concat(),
-            )
-            .await,
-            "bigint,text"
+            columns(store.pool(), "official_price_versions").await,
+            [
+                "cached_input_currency,cached_input_minor,effective_at,id,",
+                "input_currency,input_minor,model,origin,",
+                "output_currency,output_minor,platform",
+            ]
+            .concat()
         );
+        assert_eq!(
+            columns(store.pool(), "discount_versions").await,
+            "channel,denominator,effective_at,id,numerator,origin,scope_kind,scope_model"
+        );
+        assert_eq!(
+            columns(store.pool(), "selling_price_versions").await,
+            [
+                "cached_input_currency,cached_input_minor,channel,discount,",
+                "effective_at,id,input_currency,input_minor,model,official,",
+                "output_currency,output_minor",
+            ]
+            .concat()
+        );
+    });
+}
+
+#[test]
+fn official_query_time_and_empty_keys() {
+    block(async {
+        let store = fresh().await;
         let early = official("o-100", 100, prices(Currency::Cny, 10, 0, 20));
         let (platform, model) = (early.platform.clone(), early.model.clone());
         store.insert_official(early.clone()).await.expect("early");
@@ -558,27 +592,27 @@ fn official_constraint_names_and_one_concurrent_winner() {
         let mut same_time = row.clone();
         same_time.id = OfficialPriceVersionId("o-other".into());
         expect_code(store.insert_official(same_time).await, "duplicate");
-        let duplicate_id = [
-            "INSERT INTO official_price_versions ",
-            "(id, platform, model, input_currency, input_minor, ",
-            "cached_input_currency, cached_input_minor, output_currency, ",
-            "output_minor, effective_at, origin) VALUES ",
-            "('o-100', 'openai', 'gpt-4o-mini', 'USD', 1, 'USD', 0, 'USD', 1, 180, 'page')",
-        ]
-        .concat();
-        let error = sqlx::query(sqlx::AssertSqlSafe(duplicate_id))
-            .execute(store.pool())
-            .await
-            .expect_err("pkey");
-        let sqlx::Error::Database(db) = error else {
-            panic!("database");
-        };
-        assert_eq!(db.constraint(), Some(crate::store::OFFICIAL_ID));
+        let mut same_id = row.clone();
+        same_id.effective_at = UnixMillis(180);
+        expect_code(store.insert_official(same_id).await, "id");
+        assert_eq!(
+            store
+                .official_at(&row.platform, &row.model, UnixMillis(100))
+                .await
+                .expect("kept"),
+            row
+        );
         sqlx::query("DROP TABLE official_price_versions")
             .execute(store.pool())
             .await
             .expect("drop");
         expect_code(store.insert_official(row.clone()).await, "database");
+        expect_code(
+            store
+                .official_at(&row.platform, &row.model, UnixMillis(100))
+                .await,
+            "database",
+        );
         let race = fresh().await;
         let first = official("race-a", 100, prices(Currency::Usd, 1, 0, 2));
         let mut second = first.clone();
@@ -604,3 +638,4 @@ fn official_constraint_names_and_one_concurrent_winner() {
         assert_eq!(count(race.pool(), "official_price_versions").await, 1);
     });
 }
+
