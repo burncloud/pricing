@@ -638,4 +638,3 @@ fn official_constraint_names_and_one_concurrent_winner() {
         assert_eq!(count(race.pool(), "official_price_versions").await, 1);
     });
 }
-
