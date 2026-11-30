@@ -4,7 +4,7 @@ use kernel::model::{Currency, ModelId, Money, PlatformId, UnixMillis};
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::{Row, SqlSafeStr};
 
-use crate::{MIGRATIONS_TABLE, StoreError};
+use crate::{StoreError, MIGRATIONS_TABLE};
 
 pub(crate) const OFFICIAL_ID: &str = "official_price_versions_pkey";
 pub(crate) const OFFICIAL_AT: &str = "official_price_versions_effective_key";
@@ -14,11 +14,7 @@ const SELECT_OFFICIAL: &str = "SELECT id, platform, model, input_currency, input
 
 /// 官网价的 Postgres 存储。
 ///
-/// 只插入。已有行的 `UPDATE`、`DELETE` 和 `TRUNCATE` 由数据库触发器拒绝。给定平台、模型和时刻，返回 `effective_at` 小于或等于该时刻、且生效时间最晚的一条。同一查询键可以插入更早的 `effective_at`。查不到时不回退到其他平台或模型。
-///
-/// `TokenPrices::cached_input` 为 0 时照原样保存。本存储不判断能否计价或上架，也不补价。币种保存 `Currency` 的全部变体，不写死 `USD`。
-///
-/// 查询时刻大于 `i64::MAX`，或查询键含有 `NUL` 时，返回 `PriceVersionError::Rejected`（`PriceVersionRejection::NoEffectiveVersion`），不访问数据库。查询键为空字符串时返回 `PriceVersionError::Storage`（`StoreError::Empty`）。
+/// 只插入。`UPDATE`、`DELETE` 和 `TRUNCATE` 由数据库触发器拒绝。返回 `effective_at` 小于或等于查询时刻、且生效时间最晚的一条。可以补插更早的时间。查不到时不回退到其他平台或模型。`cached_input` 为 0 时照原样保存。不判断能否计价或上架，也不补价。币种保存 `Currency` 的全部变体。两个查询键都无效（空或含 `NUL`）时返回 `NoEffectiveVersion`。只有一个键为空、另一个有效时返回 `StoreError::Empty`。查询时刻大于 `i64::MAX`，或某个键含 `NUL` 且另一个有效时，也返回 `NoEffectiveVersion`，不访问数据库。
 #[must_use]
 #[derive(Clone)]
 pub struct PostgresPriceVersions {
@@ -31,42 +27,49 @@ impl PostgresPriceVersions {
         Self { pool }
     }
 
-    /// 执行本 crate 的迁移。已经执行过的版本会再成功一次。
-    ///
-    /// 迁移记录写在 [`MIGRATIONS_TABLE`]，可以与 billing-postgres、identity-postgres、supply-postgres、channel-registry 共用同一 schema。
+    /// 执行本 crate 的迁移。已经执行过的版本会再成功一次。记录写在 [`MIGRATIONS_TABLE`]。
     ///
     /// # Errors
     ///
     /// 迁移失败时返回 [`StoreError::Migrate`]。
     pub async fn migrate(&self) -> Result<(), StoreError> {
-        let mut migrator = Migrator::with_migrations(vec![
-            migration(1, "official", include_str!("../migrations/0001_official.sql")),
-        ]);
+        let mut migrator = Migrator::with_migrations(vec![migration(
+            1,
+            "official",
+            include_str!("../migrations/0001_official.sql"),
+        )]);
         migrator.dangerous_set_table_name(MIGRATIONS_TABLE);
-        migrator.run(&self.pool).await.map_err(|error| StoreError::Migrate(Box::new(error)))
+        migrator
+            .run(&self.pool)
+            .await
+            .map_err(|error| StoreError::Migrate(Box::new(error)))
     }
-}
 
-#[cfg(test)]
-impl PostgresPriceVersions {
-    pub(crate) fn pool(&self) -> &sqlx::PgPool {
-        &self.pool
-    }
-}
-
-impl PostgresPriceVersions {
     /// 插入一条官网价版本。
     ///
     /// # Errors
     ///
     /// 同一平台、同一模型、同一 `effective_at` 返回 `PriceVersionError::Rejected`（`PriceVersionRejection::DuplicateEffectiveAt`）。版本 ID 重复、空字符串、`NUL`、币种不一致、纳单位或 `effective_at` 超出 `BIGINT`、数据库失败都返回 `PriceVersionError::Storage`，分别是 `StoreError::DuplicateId`、`Empty`、`Nul`、`MixedCurrency`、`MinorOutOfRange`、`ClockOutOfRange`、`Database`。
-    pub async fn insert_official(&self, version: OfficialPriceVersion) -> Result<(), PriceVersionError<StoreError>> {
+    pub async fn insert_official(
+        &self,
+        version: OfficialPriceVersion,
+    ) -> Result<(), PriceVersionError<StoreError>> {
         let bound = prepare_official(&version)?;
         sqlx::query(INSERT_OFFICIAL)
-            .bind(version.id.0.as_str()).bind(version.platform.0.as_str()).bind(version.model.0.as_str())
-            .bind(bound.prices.code).bind(bound.prices.input).bind(bound.prices.code).bind(bound.prices.cached)
-            .bind(bound.prices.code).bind(bound.prices.output).bind(bound.effective_at).bind(version.origin.0.as_str())
-            .execute(&self.pool).await.map_err(|error| map_insert(error, OFFICIAL_ID, OFFICIAL_AT))?;
+            .bind(version.id.0.as_str())
+            .bind(version.platform.0.as_str())
+            .bind(version.model.0.as_str())
+            .bind(bound.prices.code)
+            .bind(bound.prices.input)
+            .bind(bound.prices.code)
+            .bind(bound.prices.cached)
+            .bind(bound.prices.code)
+            .bind(bound.prices.output)
+            .bind(bound.effective_at)
+            .bind(version.origin.0.as_str())
+            .execute(&self.pool)
+            .await
+            .map_err(|error| map_insert(error, OFFICIAL_ID, OFFICIAL_AT))?;
         Ok(())
     }
 
@@ -74,31 +77,76 @@ impl PostgresPriceVersions {
     ///
     /// # Errors
     ///
-    /// 没有当时生效的版本，或查询时刻大于 `i64::MAX`，或查询键含 `NUL`，返回 `PriceVersionError::Rejected`（`PriceVersionRejection::NoEffectiveVersion`）。查询键为空返回 `StoreError::Empty`。读到无法还原的行返回 `StoreError::Corrupt`。数据库失败返回 `StoreError::Database`。
-    pub async fn official_at(&self, platform: &PlatformId, model: &ModelId, at: UnixMillis) -> Result<OfficialPriceVersion, PriceVersionError<StoreError>> {
-        let row = sqlx::query(SELECT_OFFICIAL).bind(query_text(&platform.0)?).bind(query_text(&model.0)?).bind(query_clock(at)?).fetch_optional(&self.pool).await.map_err(storage)?;
-        row.as_ref().map(read_official).transpose().map_err(PriceVersionError::Storage)?.ok_or_else(missing)
+    /// 没有当时生效的版本，查询时刻大于 `i64::MAX`，某个查询键含 `NUL`，或两个查询键都无效时，返回 `PriceVersionError::Rejected`（`PriceVersionRejection::NoEffectiveVersion`）。只有一个查询键为空时返回 `StoreError::Empty`。读到空文本、无法识别的币种或负数纳单位时返回 `StoreError::Corrupt`。数据库失败返回 `StoreError::Database`。
+    pub async fn official_at(
+        &self,
+        platform: &PlatformId,
+        model: &ModelId,
+        at: UnixMillis,
+    ) -> Result<OfficialPriceVersion, PriceVersionError<StoreError>> {
+        query_keys(&[&platform.0, &model.0])?;
+        let row = sqlx::query(SELECT_OFFICIAL)
+            .bind(platform.0.as_str())
+            .bind(model.0.as_str())
+            .bind(query_clock(at)?)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage)?;
+        row.as_ref()
+            .map(read_official)
+            .transpose()
+            .map_err(PriceVersionError::Storage)?
+            .ok_or_else(missing)
     }
-
 }
 
-struct BoundPrices { code: &'static str, input: i64, cached: i64, output: i64 }
-struct TimedPrices { prices: BoundPrices, effective_at: i64 }
+struct BoundPrices {
+    code: &'static str,
+    input: i64,
+    cached: i64,
+    output: i64,
+}
+struct TimedPrices {
+    prices: BoundPrices,
+    effective_at: i64,
+}
 
 fn migration(version: i64, description: &'static str, sql: &'static str) -> Migration {
-    Migration::new(version, description.into(), MigrationType::Simple, sql.into_sql_str(), false)
+    Migration::new(
+        version,
+        description.into(),
+        MigrationType::Simple,
+        sql.into_sql_str(),
+        false,
+    )
 }
 
-fn missing() -> PriceVersionError<StoreError> { PriceVersionError::Rejected(PriceVersionRejection::NoEffectiveVersion) }
-fn storage(error: sqlx::Error) -> PriceVersionError<StoreError> { PriceVersionError::Storage(StoreError::Database(Box::new(error))) }
-fn database(error: sqlx::Error) -> StoreError { StoreError::Database(Box::new(error)) }
+fn missing() -> PriceVersionError<StoreError> {
+    PriceVersionError::Rejected(PriceVersionRejection::NoEffectiveVersion)
+}
+fn storage(error: sqlx::Error) -> PriceVersionError<StoreError> {
+    PriceVersionError::Storage(StoreError::Database(Box::new(error)))
+}
+fn database(error: sqlx::Error) -> StoreError {
+    StoreError::Database(Box::new(error))
+}
 
-fn map_insert(error: sqlx::Error, id_constraint: &str, at_constraint: &str) -> PriceVersionError<StoreError> {
+fn map_insert(
+    error: sqlx::Error,
+    id_constraint: &str,
+    at_constraint: &str,
+) -> PriceVersionError<StoreError> {
     if let sqlx::Error::Database(db) = &error {
         if db.code().as_deref() == Some("23505") {
             match db.constraint() {
-                Some(name) if name == at_constraint => return PriceVersionError::Rejected(PriceVersionRejection::DuplicateEffectiveAt),
-                Some(name) if name == id_constraint => return PriceVersionError::Storage(StoreError::DuplicateId),
+                Some(name) if name == at_constraint => {
+                    return PriceVersionError::Rejected(
+                        PriceVersionRejection::DuplicateEffectiveAt,
+                    );
+                }
+                Some(name) if name == id_constraint => {
+                    return PriceVersionError::Storage(StoreError::DuplicateId);
+                }
                 Some(_) | None => {}
             }
         }
@@ -108,63 +156,158 @@ fn map_insert(error: sqlx::Error, id_constraint: &str, at_constraint: &str) -> P
 
 fn texts(values: &[&str]) -> Result<(), StoreError> {
     for value in values {
-        if value.is_empty() { return Err(StoreError::Empty); }
-        if value.contains('\0') { return Err(StoreError::Nul); }
+        if value.is_empty() {
+            return Err(StoreError::Empty);
+        }
+        if value.contains('\0') {
+            return Err(StoreError::Nul);
+        }
     }
     Ok(())
 }
 
 fn query_text(value: &str) -> Result<&str, PriceVersionError<StoreError>> {
-    if value.contains('\0') { Err(missing()) } else if value.is_empty() { Err(PriceVersionError::Storage(StoreError::Empty)) } else { Ok(value) }
+    if value.contains('\0') {
+        Err(missing())
+    } else if value.is_empty() {
+        Err(PriceVersionError::Storage(StoreError::Empty))
+    } else {
+        Ok(value)
+    }
 }
 
-fn query_clock(at: UnixMillis) -> Result<i64, PriceVersionError<StoreError>> { i64::try_from(at.0).map_err(|_| missing()) }
-fn fit_i64(value: u64) -> Result<i64, StoreError> { i64::try_from(value).map_err(|_| StoreError::MinorOutOfRange) }
-fn clock(at: UnixMillis) -> Result<i64, StoreError> { i64::try_from(at.0).map_err(|_| StoreError::ClockOutOfRange) }
+fn query_keys(keys: &[&str]) -> Result<(), PriceVersionError<StoreError>> {
+    if keys.len() > 1 && keys.iter().all(|key| key.is_empty() || key.contains('\0')) {
+        return Err(missing());
+    }
+    for key in keys {
+        query_text(key)?;
+    }
+    Ok(())
+}
+
+fn query_clock(at: UnixMillis) -> Result<i64, PriceVersionError<StoreError>> {
+    i64::try_from(at.0).map_err(|_| missing())
+}
+fn fit_i64(value: u64) -> Result<i64, StoreError> {
+    i64::try_from(value).map_err(|_| StoreError::MinorOutOfRange)
+}
+fn clock(at: UnixMillis) -> Result<i64, StoreError> {
+    i64::try_from(at.0).map_err(|_| StoreError::ClockOutOfRange)
+}
 
 fn currency_code(currency: Currency) -> &'static str {
-    match currency { Currency::Usd => "USD", Currency::Cny => "CNY" }
+    match currency {
+        Currency::Usd => "USD",
+        Currency::Cny => "CNY",
+    }
 }
 
 fn bind_prices(prices: TokenPrices) -> Result<BoundPrices, StoreError> {
-    if prices.input.currency != prices.cached_input.currency || prices.cached_input.currency != prices.output.currency {
+    if prices.input.currency != prices.cached_input.currency
+        || prices.cached_input.currency != prices.output.currency
+    {
         return Err(StoreError::MixedCurrency);
     }
-    Ok(BoundPrices { code: currency_code(prices.input.currency), input: fit_i64(prices.input.minor_units)?, cached: fit_i64(prices.cached_input.minor_units)?, output: fit_i64(prices.output.minor_units)? })
-}
-
-fn prepare_official(version: &OfficialPriceVersion) -> Result<TimedPrices, PriceVersionError<StoreError>> {
-    texts(&[&version.id.0, &version.platform.0, &version.model.0, &version.origin.0]).map_err(PriceVersionError::Storage)?;
-    Ok(TimedPrices { prices: bind_prices(version.prices).map_err(PriceVersionError::Storage)?, effective_at: clock(version.effective_at).map_err(PriceVersionError::Storage)? })
-}
-
-fn text_cell(row: &sqlx::postgres::PgRow, name: &str) -> Result<String, StoreError> { row.try_get(name).map_err(database) }
-fn i64_cell(row: &sqlx::postgres::PgRow, name: &str) -> Result<i64, StoreError> { row.try_get(name).map_err(database) }
-
-fn read_currency(code: &str) -> Result<Currency, StoreError> {
-    match code { "USD" => Ok(Currency::Usd), "CNY" => Ok(Currency::Cny), _ => Err(StoreError::Corrupt) }
-}
-
-fn read_units(minor: i64) -> Result<u64, StoreError> { u64::try_from(minor).map_err(|_| StoreError::Corrupt) }
-
-fn read_prices(row: &sqlx::postgres::PgRow) -> Result<TokenPrices, StoreError> {
-    let codes = [text_cell(row, "input_currency")?, text_cell(row, "cached_input_currency")?, text_cell(row, "output_currency")?];
-    let minors = [i64_cell(row, "input_minor")?, i64_cell(row, "cached_input_minor")?, i64_cell(row, "output_minor")?];
-    let currencies = [read_currency(&codes[0])?, read_currency(&codes[1])?, read_currency(&codes[2])?];
-    if currencies[0] != currencies[1] || currencies[1] != currencies[2] { return Err(StoreError::Corrupt); }
-    Ok(TokenPrices {
-        input: Money { currency: currencies[0], minor_units: read_units(minors[0])? },
-        cached_input: Money { currency: currencies[1], minor_units: read_units(minors[1])? },
-        output: Money { currency: currencies[2], minor_units: read_units(minors[2])? },
+    Ok(BoundPrices {
+        code: currency_code(prices.input.currency),
+        input: fit_i64(prices.input.minor_units)?,
+        cached: fit_i64(prices.cached_input.minor_units)?,
+        output: fit_i64(prices.output.minor_units)?,
     })
 }
 
-fn read_clock(value: i64) -> Result<UnixMillis, StoreError> { u64::try_from(value).map(UnixMillis).map_err(|_| StoreError::Corrupt) }
+fn prepare_official(
+    version: &OfficialPriceVersion,
+) -> Result<TimedPrices, PriceVersionError<StoreError>> {
+    texts(&[
+        &version.id.0,
+        &version.platform.0,
+        &version.model.0,
+        &version.origin.0,
+    ])
+    .map_err(PriceVersionError::Storage)?;
+    Ok(TimedPrices {
+        prices: bind_prices(version.prices).map_err(PriceVersionError::Storage)?,
+        effective_at: clock(version.effective_at).map_err(PriceVersionError::Storage)?,
+    })
+}
+
+fn text_cell(row: &sqlx::postgres::PgRow, name: &str) -> Result<String, StoreError> {
+    row.try_get(name).map_err(database)
+}
+fn i64_cell(row: &sqlx::postgres::PgRow, name: &str) -> Result<i64, StoreError> {
+    row.try_get(name).map_err(database)
+}
+fn text_required(row: &sqlx::postgres::PgRow, name: &str) -> Result<String, StoreError> {
+    let value = text_cell(row, name)?;
+    if value.is_empty() {
+        Err(StoreError::Corrupt)
+    } else {
+        Ok(value)
+    }
+}
+
+fn read_currency(code: &str) -> Result<Currency, StoreError> {
+    match code {
+        "USD" => Ok(Currency::Usd),
+        "CNY" => Ok(Currency::Cny),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn read_units(minor: i64) -> Result<u64, StoreError> {
+    u64::try_from(minor).map_err(|_| StoreError::Corrupt)
+}
+
+fn read_prices(row: &sqlx::postgres::PgRow) -> Result<TokenPrices, StoreError> {
+    let codes = [
+        text_cell(row, "input_currency")?,
+        text_cell(row, "cached_input_currency")?,
+        text_cell(row, "output_currency")?,
+    ];
+    let minors = [
+        i64_cell(row, "input_minor")?,
+        i64_cell(row, "cached_input_minor")?,
+        i64_cell(row, "output_minor")?,
+    ];
+    let currencies = [
+        read_currency(&codes[0])?,
+        read_currency(&codes[1])?,
+        read_currency(&codes[2])?,
+    ];
+    if currencies[0] != currencies[1] || currencies[1] != currencies[2] {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(TokenPrices {
+        input: Money {
+            currency: currencies[0],
+            minor_units: read_units(minors[0])?,
+        },
+        cached_input: Money {
+            currency: currencies[1],
+            minor_units: read_units(minors[1])?,
+        },
+        output: Money {
+            currency: currencies[2],
+            minor_units: read_units(minors[2])?,
+        },
+    })
+}
+
+fn read_clock(value: i64) -> Result<UnixMillis, StoreError> {
+    u64::try_from(value)
+        .map(UnixMillis)
+        .map_err(|_| StoreError::Corrupt)
+}
 
 fn read_official(row: &sqlx::postgres::PgRow) -> Result<OfficialPriceVersion, StoreError> {
     Ok(OfficialPriceVersion {
-        id: OfficialPriceVersionId(text_cell(row, "id")?), platform: PlatformId(text_cell(row, "platform")?), model: ModelId(text_cell(row, "model")?),
-        prices: read_prices(row)?, effective_at: read_clock(i64_cell(row, "effective_at")?)?, origin: VersionOrigin(text_cell(row, "origin")?),
+        id: OfficialPriceVersionId(text_required(row, "id")?),
+        platform: PlatformId(text_required(row, "platform")?),
+        model: ModelId(text_required(row, "model")?),
+        prices: read_prices(row)?,
+        effective_at: read_clock(i64_cell(row, "effective_at")?)?,
+        origin: VersionOrigin(text_required(row, "origin")?),
     })
 }
-
