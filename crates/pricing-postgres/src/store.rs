@@ -77,7 +77,7 @@ impl PostgresPriceVersions {
     ///
     /// # Errors
     ///
-    /// 没有当时生效的版本，查询时刻大于 `i64::MAX`，某个查询键含 `NUL`，或两个查询键都无效时，返回 `PriceVersionError::Rejected`（`PriceVersionRejection::NoEffectiveVersion`）。只有一个查询键为空时返回 `StoreError::Empty`。读到空文本、无法识别的币种或负数纳单位时返回 `StoreError::Corrupt`。数据库失败返回 `StoreError::Database`。
+    /// 先校验查询键，再校验时刻。两个键都无效返回 `NoEffectiveVersion`。只有一个键为空、另一个有效时返回 `StoreError::Empty`，即使时刻大于 `i64::MAX` 也一样。只有一个键含 `NUL`、另一个有效时返回 `NoEffectiveVersion`。键都有效但没有当时的版本，或时刻大于 `i64::MAX`，也返回 `NoEffectiveVersion`，且不访问数据库。读到空文本、无法识别的币种或负数纳单位时返回 `StoreError::Corrupt`。数据库失败返回 `StoreError::Database`。
     pub async fn official_at(
         &self,
         platform: &PlatformId,
