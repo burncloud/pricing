@@ -6,6 +6,7 @@ macro_rules! store_error {
         /// 价格版本存储失败。
         ///
         /// 业务拒绝走 `PriceVersionError::Rejected`。本类型只描述绑定前的输入问题和存储失败。
+        #[non_exhaustive]
         #[derive(Debug, thiserror::Error)]
         pub enum StoreError {
             $(

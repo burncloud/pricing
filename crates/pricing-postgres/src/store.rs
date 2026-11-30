@@ -168,4 +168,3 @@ fn read_official(row: &sqlx::postgres::PgRow) -> Result<OfficialPriceVersion, St
     })
 }
 
-
