@@ -1,6 +1,9 @@
 use billing::errors::{PriceVersionError, PriceVersionRejection};
-use billing::model::{OfficialPriceVersion, OfficialPriceVersionId, TokenPrices, VersionOrigin};
-use kernel::model::{Currency, ModelId, Money, PlatformId, UnixMillis};
+use billing::model::{
+    DiscountRatio, DiscountScope, DiscountVersion, DiscountVersionId, OfficialPriceVersion,
+    OfficialPriceVersionId, TokenPrices, VersionOrigin,
+};
+use kernel::model::{ChannelId, Currency, ModelId, Money, PlatformId, UnixMillis};
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::{Row, SqlSafeStr};
 
@@ -8,9 +11,22 @@ use crate::{StoreError, MIGRATIONS_TABLE};
 
 pub(crate) const OFFICIAL_ID: &str = "official_price_versions_pkey";
 pub(crate) const OFFICIAL_AT: &str = "official_price_versions_effective_key";
+pub(crate) const DISCOUNT_ID: &str = "discount_versions_pkey";
+pub(crate) const DISCOUNT_AT: &str = "discount_versions_effective_key";
 
 const INSERT_OFFICIAL: &str = "INSERT INTO official_price_versions (id, platform, model, input_currency, input_minor, cached_input_currency, cached_input_minor, output_currency, output_minor, effective_at, origin) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)";
 const SELECT_OFFICIAL: &str = "SELECT id, platform, model, input_currency, input_minor, cached_input_currency, cached_input_minor, output_currency, output_minor, effective_at, origin FROM official_price_versions WHERE platform = $1 AND model = $2 AND effective_at <= $3 ORDER BY effective_at DESC LIMIT 1";
+const INSERT_DISCOUNT: &str = concat!(
+    "INSERT INTO discount_versions (id, channel, scope_kind, scope_model, ",
+    "numerator, denominator, effective_at, origin) ",
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+);
+const SELECT_DISCOUNT: &str = concat!(
+    "SELECT id, channel, scope_kind, scope_model, numerator, denominator, ",
+    "effective_at, origin FROM discount_versions WHERE channel = $1 ",
+    "AND scope_kind = $2 AND scope_model = $3 AND effective_at <= $4 ",
+    "ORDER BY effective_at DESC LIMIT 1",
+);
 
 /// 官网价的 Postgres 存储。
 ///
@@ -33,18 +49,34 @@ impl PostgresPriceVersions {
     ///
     /// 迁移失败时返回 [`StoreError::Migrate`]。
     pub async fn migrate(&self) -> Result<(), StoreError> {
-        let mut migrator = Migrator::with_migrations(vec![migration(
-            1,
-            "official",
-            include_str!("../migrations/0001_official.sql"),
-        )]);
+        let mut migrator = Migrator::with_migrations(vec![
+            migration(
+                1,
+                "official",
+                include_str!("../migrations/0001_official.sql"),
+            ),
+            migration(
+                2,
+                "discount",
+                include_str!("../migrations/0002_discount.sql"),
+            ),
+        ]);
         migrator.dangerous_set_table_name(MIGRATIONS_TABLE);
         migrator
             .run(&self.pool)
             .await
             .map_err(|error| StoreError::Migrate(Box::new(error)))
     }
+}
 
+#[cfg(test)]
+impl PostgresPriceVersions {
+    pub(crate) fn pool(&self) -> &sqlx::PgPool {
+        &self.pool
+    }
+}
+
+impl PostgresPriceVersions {
     /// 插入一条官网价版本。
     ///
     /// # Errors
@@ -94,6 +126,62 @@ impl PostgresPriceVersions {
             .map_err(storage)?;
         row.as_ref()
             .map(read_official)
+            .transpose()
+            .map_err(PriceVersionError::Storage)?
+            .ok_or_else(missing)
+    }
+
+    /// 插入一条渠道折扣版本。
+    ///
+    /// # Errors
+    ///
+    /// 同一渠道、同一 `DiscountScope`、同一 `effective_at` 返回 `PriceVersionError::Rejected`（`PriceVersionRejection::DuplicateEffectiveAt`）。版本 ID 重复、空字符串、`NUL`、分母为 0、整数或 `effective_at` 超出 `BIGINT`、数据库失败都返回 `PriceVersionError::Storage`，分别是 `StoreError::DuplicateId`、`Empty`、`Nul`、`ZeroDenominator`、`MinorOutOfRange`、`ClockOutOfRange`、`Database`。
+    pub async fn insert_discount(
+        &self,
+        version: DiscountVersion,
+    ) -> Result<(), PriceVersionError<StoreError>> {
+        let bound = prepare_discount(&version)?;
+        sqlx::query(INSERT_DISCOUNT)
+            .bind(version.id.0.as_str())
+            .bind(version.channel.0.as_str())
+            .bind(bound.kind)
+            .bind(bound.model)
+            .bind(bound.numerator)
+            .bind(bound.denominator)
+            .bind(bound.effective_at)
+            .bind(version.origin.0.as_str())
+            .execute(&self.pool)
+            .await
+            .map_err(|error| map_insert(error, DISCOUNT_ID, DISCOUNT_AT))?;
+        Ok(())
+    }
+
+    /// 查询当时生效的渠道折扣。`Channel` 与 `Model` 互不回退。
+    ///
+    /// # Errors
+    ///
+    /// 先校验查询键，再校验时刻。`Channel` 只有渠道一个键：渠道为空返回 `StoreError::Empty`，渠道含 `NUL` 返回 `NoEffectiveVersion`。`Model` 有两个键：两个都无效返回 `NoEffectiveVersion`；只有渠道为空且模型有效返回 `StoreError::Empty`；只有一个键含 `NUL`、另一个有效返回 `NoEffectiveVersion`。键都有效但没有当时的版本，或时刻大于 `i64::MAX`，也返回 `NoEffectiveVersion`。读到空文本或不合规范围时返回 `StoreError::Corrupt`。数据库失败返回 `StoreError::Database`。
+    pub async fn discount_at(
+        &self,
+        channel: &ChannelId,
+        scope: &DiscountScope,
+        at: UnixMillis,
+    ) -> Result<DiscountVersion, PriceVersionError<StoreError>> {
+        let (kind, model) = scope_parts(scope);
+        match scope {
+            DiscountScope::Channel => query_keys(&[&channel.0])?,
+            DiscountScope::Model(name) => query_keys(&[&channel.0, &name.0])?,
+        }
+        let row = sqlx::query(SELECT_DISCOUNT)
+            .bind(channel.0.as_str())
+            .bind(kind)
+            .bind(model)
+            .bind(query_clock(at)?)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage)?;
+        row.as_ref()
+            .map(read_discount)
             .transpose()
             .map_err(PriceVersionError::Storage)?
             .ok_or_else(missing)
@@ -307,6 +395,78 @@ fn read_official(row: &sqlx::postgres::PgRow) -> Result<OfficialPriceVersion, St
         platform: PlatformId(text_required(row, "platform")?),
         model: ModelId(text_required(row, "model")?),
         prices: read_prices(row)?,
+        effective_at: read_clock(i64_cell(row, "effective_at")?)?,
+        origin: VersionOrigin(text_required(row, "origin")?),
+    })
+}
+
+struct BoundDiscount<'a> {
+    kind: &'static str,
+    model: &'a str,
+    numerator: i64,
+    denominator: i64,
+    effective_at: i64,
+}
+
+fn bind_ratio(ratio: DiscountRatio) -> Result<(i64, i64), StoreError> {
+    if ratio.denominator == 0 {
+        return Err(StoreError::ZeroDenominator);
+    }
+    Ok((fit_i64(ratio.numerator)?, fit_i64(ratio.denominator)?))
+}
+
+fn scope_parts(scope: &DiscountScope) -> (&'static str, &str) {
+    match scope {
+        DiscountScope::Channel => ("channel", ""),
+        DiscountScope::Model(model) => ("model", model.0.as_str()),
+    }
+}
+
+fn prepare_discount(
+    version: &DiscountVersion,
+) -> Result<BoundDiscount<'_>, PriceVersionError<StoreError>> {
+    texts(&[&version.id.0, &version.channel.0, &version.origin.0])
+        .map_err(PriceVersionError::Storage)?;
+    let (kind, model) = scope_parts(&version.scope);
+    if let DiscountScope::Model(name) = &version.scope {
+        texts(&[&name.0]).map_err(PriceVersionError::Storage)?;
+    }
+    let (numerator, denominator) = bind_ratio(version.ratio).map_err(PriceVersionError::Storage)?;
+    Ok(BoundDiscount {
+        kind,
+        model,
+        numerator,
+        denominator,
+        effective_at: clock(version.effective_at).map_err(PriceVersionError::Storage)?,
+    })
+}
+
+fn read_scope(kind: &str, model: &str) -> Result<DiscountScope, StoreError> {
+    match (kind, model) {
+        ("channel", "") => Ok(DiscountScope::Channel),
+        ("model", name) if !name.is_empty() => Ok(DiscountScope::Model(ModelId(name.to_owned()))),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn read_ratio(numerator: i64, denominator: i64) -> Result<DiscountRatio, StoreError> {
+    if denominator <= 0 || numerator < 0 {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(DiscountRatio {
+        numerator: read_units(numerator)?,
+        denominator: read_units(denominator)?,
+    })
+}
+
+fn read_discount(row: &sqlx::postgres::PgRow) -> Result<DiscountVersion, StoreError> {
+    let kind = text_cell(row, "scope_kind")?;
+    let model = text_cell(row, "scope_model")?;
+    Ok(DiscountVersion {
+        id: DiscountVersionId(text_required(row, "id")?),
+        channel: ChannelId(text_required(row, "channel")?),
+        scope: read_scope(&kind, &model)?,
+        ratio: read_ratio(i64_cell(row, "numerator")?, i64_cell(row, "denominator")?)?,
         effective_at: read_clock(i64_cell(row, "effective_at")?)?,
         origin: VersionOrigin(text_required(row, "origin")?),
     })
