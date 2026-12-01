@@ -99,6 +99,20 @@ async fn columns(pool: &sqlx::PgPool, table: &str) -> String {
     names.join(",")
 }
 
+async fn data_types(pool: &sqlx::PgPool, table: &str) -> String {
+    let query = [
+        "SELECT string_agg(DISTINCT data_type, ',' ORDER BY data_type) ",
+        "FROM information_schema.columns ",
+        "WHERE table_schema = current_schema() AND table_name = $1",
+    ]
+    .concat();
+    sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .bind(table)
+        .fetch_one(pool)
+        .await
+        .expect("types")
+}
+
 async fn count(pool: &sqlx::PgPool, table: &str) -> i64 {
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*)::bigint FROM {table}"
@@ -427,6 +441,13 @@ fn official_versions_follow_time_and_reject_mutation() {
             ]
             .concat()
         );
+        for table in [
+            "official_price_versions",
+            "discount_versions",
+            "selling_price_versions",
+        ] {
+            assert_eq!(data_types(store.pool(), table).await, "bigint,text");
+        }
     });
 }
 
