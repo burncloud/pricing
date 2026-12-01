@@ -19,8 +19,19 @@ pub(crate) const DISCOUNT_AT: &str = "discount_versions_effective_key";
 pub(crate) const SELLING_ID: &str = "selling_price_versions_pkey";
 pub(crate) const SELLING_AT: &str = "selling_price_versions_effective_key";
 
-const INSERT_OFFICIAL: &str = "INSERT INTO official_price_versions (id, platform, model, input_currency, input_minor, cached_input_currency, cached_input_minor, output_currency, output_minor, effective_at, origin) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)";
-const SELECT_OFFICIAL: &str = "SELECT id, platform, model, input_currency, input_minor, cached_input_currency, cached_input_minor, output_currency, output_minor, effective_at, origin FROM official_price_versions WHERE platform = $1 AND model = $2 AND effective_at <= $3 ORDER BY effective_at DESC LIMIT 1";
+const INSERT_OFFICIAL: &str = concat!(
+    "INSERT INTO official_price_versions (id, platform, model, ",
+    "input_currency, input_minor, cached_input_currency, cached_input_minor, ",
+    "output_currency, output_minor, effective_at, origin) ",
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+);
+const SELECT_OFFICIAL: &str = concat!(
+    "SELECT id, platform, model, input_currency, input_minor, ",
+    "cached_input_currency, cached_input_minor, output_currency, output_minor, ",
+    "effective_at, origin FROM official_price_versions ",
+    "WHERE platform = $1 AND model = $2 AND effective_at <= $3 ",
+    "ORDER BY effective_at DESC LIMIT 1",
+);
 const INSERT_DISCOUNT: &str = concat!(
     "INSERT INTO discount_versions (id, channel, scope_kind, scope_model, ",
     "numerator, denominator, effective_at, origin) ",
