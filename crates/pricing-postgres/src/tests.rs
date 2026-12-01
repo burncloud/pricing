@@ -377,7 +377,11 @@ fn official_versions_follow_time_and_reject_mutation() {
         assert_eq!(
             scalar(
                 store.pool(),
-                "SELECT version::text || ',' || description FROM _pricing_sqlx_migrations ORDER BY version"
+                &[
+                    "SELECT version::text || ',' || description ",
+                    "FROM _pricing_sqlx_migrations ORDER BY version",
+                ]
+                .concat(),
             )
             .await,
             "1,official|2,discount|3,selling"
