@@ -1024,3 +1024,400 @@ fn corrupt_currency_is_not_a_price() {
         );
     });
 }
+
+async fn official_row(
+    store: &PostgresPriceVersions,
+    platform: &PlatformId,
+    model: &ModelId,
+    at: u64,
+) -> OfficialPriceVersion {
+    store
+        .official_at(platform, model, UnixMillis(at))
+        .await
+        .expect("row")
+}
+
+async fn discount_row(
+    store: &PostgresPriceVersions,
+    channel: &ChannelId,
+    scope: &DiscountScope,
+    at: u64,
+) -> DiscountVersion {
+    store
+        .discount_at(channel, scope, UnixMillis(at))
+        .await
+        .expect("row")
+}
+
+async fn selling_row(
+    store: &PostgresPriceVersions,
+    channel: &ChannelId,
+    model: &ModelId,
+    at: u64,
+) -> SellingPriceVersion {
+    store
+        .selling_at(channel, model, UnixMillis(at))
+        .await
+        .expect("row")
+}
+
+#[test]
+fn discount_rejections_cover_bounds_and_zero_denominator() {
+    block(async {
+        let store = fresh().await;
+        let mut empty_channel = discount("d", DiscountScope::Channel, 1, 1);
+        empty_channel.channel = ChannelId(String::new());
+        let mut empty_origin = discount("d", DiscountScope::Channel, 1, 1);
+        empty_origin.origin = VersionOrigin(String::new());
+        let mut clock = discount("d", DiscountScope::Channel, 1, 1);
+        clock.effective_at = UnixMillis(u64::MAX);
+        let mut minor = discount("d", DiscountScope::Channel, 1, 1);
+        minor.ratio.numerator = above_i64();
+        let mut zero = discount("d", DiscountScope::Channel, 1, 1);
+        zero.ratio.denominator = 0;
+        drive_rejections(
+            &store,
+            "discount_versions",
+            vec![
+                (
+                    "empty",
+                    plan(|store| {
+                        Box::pin(async move { store.insert_discount(empty_channel).await })
+                    }),
+                ),
+                (
+                    "empty",
+                    plan(|store| {
+                        Box::pin(async move { store.insert_discount(empty_origin).await })
+                    }),
+                ),
+                (
+                    "clock",
+                    plan(|store| Box::pin(async move { store.insert_discount(clock).await })),
+                ),
+                (
+                    "minor",
+                    plan(|store| Box::pin(async move { store.insert_discount(minor).await })),
+                ),
+                (
+                    "zero",
+                    plan(|store| Box::pin(async move { store.insert_discount(zero).await })),
+                ),
+            ],
+        )
+        .await;
+    });
+}
+
+#[test]
+fn official_and_discount_text_fields_reject_nul() {
+    block(async {
+        let store = fresh().await;
+        let mut official_id = official("o", 1, prices(Currency::Usd, 1, 0, 1));
+        official_id.id = OfficialPriceVersionId("i\0".into());
+        let mut official_platform = official("o", 1, prices(Currency::Usd, 1, 0, 1));
+        official_platform.platform = PlatformId("p\0".into());
+        let mut official_model = official("o", 1, prices(Currency::Usd, 1, 0, 1));
+        official_model.model = ModelId("m\0".into());
+        let mut official_origin = official("o", 1, prices(Currency::Usd, 1, 0, 1));
+        official_origin.origin = VersionOrigin("o\0".into());
+        let mut discount_id = discount("d", DiscountScope::Channel, 1, 1);
+        discount_id.id = DiscountVersionId("d\0".into());
+        let mut discount_channel = discount("d", DiscountScope::Channel, 1, 1);
+        discount_channel.channel = ChannelId("c\0".into());
+        let mut discount_origin = discount("d", DiscountScope::Channel, 1, 1);
+        discount_origin.origin = VersionOrigin("o\0".into());
+        let mut discount_model = discount("d", DiscountScope::Channel, 1, 1);
+        discount_model.scope = DiscountScope::Model(ModelId("m\0".into()));
+        drive_rejections(
+            &store,
+            "official_price_versions",
+            vec![
+                (
+                    "nul",
+                    plan(|store| Box::pin(async move { store.insert_official(official_id).await })),
+                ),
+                (
+                    "nul",
+                    plan(|store| {
+                        Box::pin(async move { store.insert_official(official_platform).await })
+                    }),
+                ),
+                (
+                    "nul",
+                    plan(|store| {
+                        Box::pin(async move { store.insert_official(official_model).await })
+                    }),
+                ),
+                (
+                    "nul",
+                    plan(|store| {
+                        Box::pin(async move { store.insert_official(official_origin).await })
+                    }),
+                ),
+            ],
+        )
+        .await;
+        drive_rejections(
+            &store,
+            "discount_versions",
+            vec![
+                (
+                    "nul",
+                    plan(|store| Box::pin(async move { store.insert_discount(discount_id).await })),
+                ),
+                (
+                    "nul",
+                    plan(|store| {
+                        Box::pin(async move { store.insert_discount(discount_channel).await })
+                    }),
+                ),
+                (
+                    "nul",
+                    plan(|store| {
+                        Box::pin(async move { store.insert_discount(discount_origin).await })
+                    }),
+                ),
+                (
+                    "nul",
+                    plan(|store| {
+                        Box::pin(async move { store.insert_discount(discount_model).await })
+                    }),
+                ),
+            ],
+        )
+        .await;
+    });
+}
+
+#[test]
+fn selling_text_fields_reject_nul() {
+    block(async {
+        let store = fresh().await;
+        let mut selling_id = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
+        selling_id.id = SellingPriceVersionId("s\0".into());
+        let mut selling_channel = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
+        selling_channel.channel = ChannelId("c\0".into());
+        let mut selling_model = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
+        selling_model.model = ModelId("m\0".into());
+        let mut selling_official = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
+        selling_official.official = OfficialPriceVersionId("o\0".into());
+        let mut selling_discount = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
+        selling_discount.discount = DiscountVersionId("d\0".into());
+        drive_rejections(
+            &store,
+            "selling_price_versions",
+            vec![
+                (
+                    "nul",
+                    plan(|store| Box::pin(async move { store.insert_selling(selling_id).await })),
+                ),
+                (
+                    "nul",
+                    plan(|store| {
+                        Box::pin(async move { store.insert_selling(selling_channel).await })
+                    }),
+                ),
+                (
+                    "nul",
+                    plan(|store| {
+                        Box::pin(async move { store.insert_selling(selling_model).await })
+                    }),
+                ),
+                (
+                    "nul",
+                    plan(|store| {
+                        Box::pin(async move { store.insert_selling(selling_official).await })
+                    }),
+                ),
+                (
+                    "nul",
+                    plan(|store| {
+                        Box::pin(async move { store.insert_selling(selling_discount).await })
+                    }),
+                ),
+            ],
+        )
+        .await;
+    });
+}
+
+#[test]
+fn official_model_is_part_of_the_key() {
+    block(async {
+        let store = fresh().await;
+        let row = official("o-100", 100, prices(Currency::Usd, 1, 2, 3));
+        store.insert_official(row.clone()).await.expect("insert");
+        let other = ModelId("other".into());
+        let upper = ModelId("GPT-4o-mini".into());
+        expect_code(
+            store
+                .official_at(&row.platform, &other, UnixMillis(100))
+                .await,
+            "none",
+        );
+        expect_code(
+            store
+                .official_at(&row.platform, &upper, UnixMillis(100))
+                .await,
+            "none",
+        );
+        assert_eq!(
+            official_row(&store, &row.platform, &row.model, 100).await,
+            row
+        );
+    });
+}
+
+#[test]
+fn discount_channel_and_model_are_part_of_the_key() {
+    block(async {
+        let store = fresh().await;
+        let scope = DiscountScope::Model(ModelId("gpt-4o-mini".into()));
+        let row = discount("d-100", scope.clone(), 100, 9);
+        store.insert_discount(row.clone()).await.expect("insert");
+        let other_model = DiscountScope::Model(ModelId("other".into()));
+        let upper_model = DiscountScope::Model(ModelId("GPT-4o-mini".into()));
+        let other_channel = ChannelId("other".into());
+        let upper_channel = ChannelId("Qiniu".into());
+        expect_code(
+            store
+                .discount_at(&row.channel, &other_model, UnixMillis(100))
+                .await,
+            "none",
+        );
+        expect_code(
+            store
+                .discount_at(&row.channel, &upper_model, UnixMillis(100))
+                .await,
+            "none",
+        );
+        expect_code(
+            store
+                .discount_at(&other_channel, &scope, UnixMillis(100))
+                .await,
+            "none",
+        );
+        expect_code(
+            store
+                .discount_at(&upper_channel, &scope, UnixMillis(100))
+                .await,
+            "none",
+        );
+        assert_eq!(discount_row(&store, &row.channel, &scope, 100).await, row);
+    });
+}
+
+#[test]
+fn selling_channel_and_model_are_part_of_the_key() {
+    block(async {
+        let store = fresh().await;
+        let row = selling("s-100", 100, prices(Currency::Usd, 1, 0, 2));
+        store.insert_selling(row.clone()).await.expect("insert");
+        let other_channel = ChannelId("other".into());
+        let upper_channel = ChannelId("Qiniu".into());
+        let other_model = ModelId("other".into());
+        let upper_model = ModelId("GPT-4o-mini".into());
+        expect_code(
+            store
+                .selling_at(&other_channel, &row.model, UnixMillis(100))
+                .await,
+            "none",
+        );
+        expect_code(
+            store
+                .selling_at(&upper_channel, &row.model, UnixMillis(100))
+                .await,
+            "none",
+        );
+        expect_code(
+            store
+                .selling_at(&row.channel, &other_model, UnixMillis(100))
+                .await,
+            "none",
+        );
+        expect_code(
+            store
+                .selling_at(&row.channel, &upper_model, UnixMillis(100))
+                .await,
+            "none",
+        );
+        assert_eq!(
+            selling_row(&store, &row.channel, &row.model, 100).await,
+            row
+        );
+    });
+}
+
+#[test]
+fn official_times_are_read_after_both_versions() {
+    block(async {
+        let store = fresh().await;
+        let early = official("o-100", 100, prices(Currency::Usd, 1, 2, 3));
+        let later = official("o-200", 200, prices(Currency::Cny, 4, 0, 5));
+        let (platform, model) = (early.platform.clone(), early.model.clone());
+        store.insert_official(early.clone()).await.expect("early");
+        store.insert_official(later.clone()).await.expect("later");
+        expect_code(
+            store.official_at(&platform, &model, UnixMillis(99)).await,
+            "none",
+        );
+        assert_eq!(official_row(&store, &platform, &model, 100).await, early);
+        assert_eq!(official_row(&store, &platform, &model, 150).await, early);
+        assert_eq!(official_row(&store, &platform, &model, 200).await, later);
+        assert_eq!(official_row(&store, &platform, &model, 10_000).await, later);
+        let back = official("o-50", 50, prices(Currency::Usd, 6, 0, 7));
+        store.insert_official(back.clone()).await.expect("back");
+        assert_eq!(official_row(&store, &platform, &model, 50).await, back);
+        assert_eq!(official_row(&store, &platform, &model, 200).await, later);
+    });
+}
+
+#[test]
+fn discount_times_are_read_after_both_versions() {
+    block(async {
+        let store = fresh().await;
+        let scope = DiscountScope::Model(ModelId("gpt-4o-mini".into()));
+        let early = discount("d-100", scope.clone(), 100, 9);
+        let later = discount("d-200", scope.clone(), 200, 6);
+        let channel = early.channel.clone();
+        store.insert_discount(early.clone()).await.expect("early");
+        store.insert_discount(later.clone()).await.expect("later");
+        expect_code(
+            store.discount_at(&channel, &scope, UnixMillis(99)).await,
+            "none",
+        );
+        assert_eq!(discount_row(&store, &channel, &scope, 100).await, early);
+        assert_eq!(discount_row(&store, &channel, &scope, 150).await, early);
+        assert_eq!(discount_row(&store, &channel, &scope, 200).await, later);
+        assert_eq!(discount_row(&store, &channel, &scope, 10_000).await, later);
+        let back = discount("d-50", scope.clone(), 50, 7);
+        store.insert_discount(back.clone()).await.expect("back");
+        assert_eq!(discount_row(&store, &channel, &scope, 50).await, back);
+        assert_eq!(discount_row(&store, &channel, &scope, 200).await, later);
+    });
+}
+
+#[test]
+fn selling_times_are_read_after_both_versions() {
+    block(async {
+        let store = fresh().await;
+        let early = selling("s-100", 100, prices(Currency::Cny, 3, 0, 4));
+        let later = selling("s-200", 200, prices(Currency::Usd, 5, 6, 7));
+        let (channel, model) = (early.channel.clone(), early.model.clone());
+        store.insert_selling(early.clone()).await.expect("early");
+        store.insert_selling(later.clone()).await.expect("later");
+        expect_code(
+            store.selling_at(&channel, &model, UnixMillis(99)).await,
+            "none",
+        );
+        assert_eq!(selling_row(&store, &channel, &model, 100).await, early);
+        assert_eq!(selling_row(&store, &channel, &model, 150).await, early);
+        assert_eq!(selling_row(&store, &channel, &model, 200).await, later);
+        assert_eq!(selling_row(&store, &channel, &model, 10_000).await, later);
+        let back = selling("s-50", 50, prices(Currency::Usd, 8, 0, 9));
+        store.insert_selling(back.clone()).await.expect("back");
+        assert_eq!(selling_row(&store, &channel, &model, 50).await, back);
+        assert_eq!(selling_row(&store, &channel, &model, 200).await, later);
+    });
+}
