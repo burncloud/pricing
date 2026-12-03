@@ -108,16 +108,11 @@ fn parse_usd(raw: &str, line: usize, col: &'static str) -> Result<Money, ParseEr
     })
 }
 fn parse_opt(raw: &str, line: usize, col: &'static str) -> Result<Option<Money>, ParseError> {
-    if raw == "-" {
-        return Ok(None);
-    }
-    parse_usd(raw, line, col).map(Some)
+    (raw != "-").then(|| parse_usd(raw, line, col)).transpose()
 }
 fn cell<'a>(cells: &[&'a str], idx: usize, line: usize) -> Result<&'a str, ParseError> {
-    let Some(&value) = cells.get(idx) else {
-        return Err(ParseError::ColumnCountMismatch(line, idx + 1, cells.len()));
-    };
-    Ok(value)
+    let err = ParseError::ColumnCountMismatch(line, idx + 1, cells.len());
+    cells.get(idx).copied().ok_or(err)
 }
 fn parse_ctx(
     cells: &[&str],
@@ -229,7 +224,8 @@ pub fn parse_official_pricing(
         };
         let sc = split_row(sr.trim(), si + 1)?;
         if sc.len() != headers.len() {
-            return Err(ParseError::ColumnCountMismatch(si + 1, headers.len(), sc.len()));
+            let err = ParseError::ColumnCountMismatch(si + 1, headers.len(), sc.len());
+            return Err(err);
         }
         if !sc.iter().copied().all(sep_ok) {
             return Err(ParseError::UnexpectedLine(si + 1, sr.trim().to_owned()));

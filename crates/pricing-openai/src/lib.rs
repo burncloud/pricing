@@ -112,15 +112,15 @@ impl ContextTokenPrices {
         input: Money,
         cached_input: Option<Money>,
         output: Money,
-        cache_write_30m: Option<Money>,
-        cache_write_12h: Option<Money>,
+        write_half_hour: Option<Money>,
+        write_twelve_hour: Option<Money>,
     ) -> Self {
         Self {
             input,
             cached_input,
             output,
-            cache_write_30m,
-            cache_write_12h,
+            cache_write_30m: write_half_hour,
+            cache_write_12h: write_twelve_hour,
         }
     }
 }
@@ -152,9 +152,7 @@ impl OpenAiTokenPrices {
     /// 含长上下文或缓存写入单价返回 [`LossyPriceError::UnsupportedCategories`]；币种不一致返回 [`LossyPriceError::MixedCurrency`]。
     pub fn to_token_prices(&self) -> Result<TokenPrices, LossyPriceError> {
         let s = self.standard;
-        if self.long_context.is_some()
-            || s.cache_write_30m.is_some()
-            || s.cache_write_12h.is_some()
+        if self.long_context.is_some() || s.cache_write_30m.is_some() || s.cache_write_12h.is_some()
         {
             return Err(LossyPriceError::UnsupportedCategories);
         }
@@ -200,8 +198,9 @@ where
     fn fetch(
         &self,
     ) -> impl Future<Output = Result<BTreeMap<Self::Key, Self::Value>, SourceError>> + Send {
+        let fut = (self.fetcher)();
         async move {
-            let fetched = (self.fetcher)().await;
+            let fetched = fut.await;
             let raw = fetched.map_err(SourceError::Fetch)?;
             let parsed = parse_official_pricing(&raw);
             parsed.map_err(|err| SourceError::Parse(err.to_string()))
@@ -286,8 +285,9 @@ where
         value: OpenAiTokenPrices,
         effective_at: UnixMillis,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        let checked = value.to_token_prices();
         async move {
-            let prices = match value.to_token_prices() {
+            let prices = match checked {
                 Ok(prices) => prices,
                 Err(source) => return Err(OfficialSinkError::Lossy(key, source)),
             };

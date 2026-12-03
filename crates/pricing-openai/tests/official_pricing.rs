@@ -1,16 +1,20 @@
+//! `OpenAI` 官网价适配离线集成测试。
+
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
-use std::future::{ready, Future, Ready};
+use std::future::{ready, Future};
 use std::num::NonZeroUsize;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use billing::errors::{PriceVersionError, PriceVersionRejection};
+use billing::errors::{PriceVersionError as Pve, PriceVersionRejection as Pvr};
 use billing::model::{
-    DiscountScope, DiscountVersion as DiscVer, OfficialPriceVersion as OffVer,
-    SellingPriceVersion as SellVer, VersionOrigin,
+    DiscountScope as Ds, DiscountVersion as Dv, OfficialPriceVersion as Ov,
+    SellingPriceVersion as Sv, VersionOrigin,
 };
 use billing::ports::PriceVersions;
-use kernel::model::{ChannelId, Currency, ModelId, Money, PlatformId, UnixMillis};
+use kernel::model::{
+    ChannelId as Cid, Currency, ModelId as Mid, Money, PlatformId as Pid, UnixMillis as Ms,
+};
 use kernel::ports::Clock;
 use pricing_fetch::{
     run_once, FailureReason, FetchSource, RecordingFailureSink, RunOutcome, SourceError, SourceId,
@@ -23,11 +27,11 @@ use pricing_openai::{
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
-type PvRes<T> = Ready<Result<T, PriceVersionError<MemErr>>>;
+type Pv<T> = Result<T, Pve<MemErr>>;
+type Sr<T> = Result<T, MemErr>;
 
 const FIXTURE: &str = include_str!("fixtures/openai_standard_pricing.md");
-const SEC: &str =
-    "Flagship models\nPrices per 1M tokens.\nStandard\n### Standard pricing data\n\n";
+const SEC: &str = "Flagship models\nPrices per 1M tokens.\nStandard\n### Standard pricing data\n\n";
 const HEAD: &str = concat!(
     "Flagship models\nPrices per 1M tokens.\nStandard\n### Standard pricing data\n\n",
     "| Model | Input | Output | Cached input |\n| --- | --- | --- | --- |\n",
@@ -92,49 +96,52 @@ fn usd(milli: u64) -> Money {
         minor_units: milli * 1_000_000,
     }
 }
-fn opt(milli: u64) -> Option<Money> {
-    (milli > 0).then(|| usd(milli))
-}
 fn ctx(v: [u64; 5]) -> ContextTokenPrices {
-    ContextTokenPrices::new(usd(v[0]), opt(v[1]), usd(v[2]), opt(v[3]), opt(v[4]))
+    let o = |x| (x > 0).then(|| usd(x));
+    ContextTokenPrices::new(usd(v[0]), o(v[1]), usd(v[2]), o(v[3]), o(v[4]))
 }
 fn simple(i: u64, c: u64, o: u64) -> Val {
     Val::new(ctx([i, c, o, 0, 0]), None)
+}
+fn unch(checked: usize) -> RunOutcome {
+    RunOutcome::Unchanged { checked }
 }
 fn written(n: usize, unchanged: usize) -> Result<RunOutcome, &'static str> {
     let written = NonZeroUsize::new(n).ok_or("nz")?;
     Ok(RunOutcome::Written { written, unchanged })
 }
+fn rec(k: &str, v: Val, t: u64) -> Result<(Key, Val, Ms), ConfigError> {
+    Ok((Key::new(k)?, v, Ms(t)))
+}
+fn chk(input: &str, ok: fn(&ParseError) -> bool) {
+    let res = parse_official_pricing(input);
+    assert!(res.as_ref().is_err_and(ok));
+}
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
-fn unused<T>() -> PvRes<T> {
-    ready(Err(PriceVersionError::Storage(MemErr("unused"))))
-}
-fn seq(pages: Vec<Result<String, String>>) -> Mutex<VecDeque<Result<String, String>>> {
-    Mutex::new(VecDeque::from(pages))
+fn unused<T: Send>() -> impl Future<Output = Pv<T>> + Send {
+    ready(Err(Pve::Storage(MemErr("unused"))))
 }
 fn pop(q: &Mutex<VecDeque<Result<String, String>>>) -> Result<String, String> {
-    let next = lock(q).pop_front();
-    next.unwrap_or_else(|| Err("empty".to_owned()))
+    lock(q).pop_front().unwrap_or_else(|| Err("empty".into()))
 }
-
 struct FixedClock(Mutex<u64>);
 impl Clock for FixedClock {
-    fn now(&self) -> UnixMillis {
-        UnixMillis(*lock(&self.0))
+    fn now(&self) -> Ms {
+        Ms(*lock(&self.0))
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("内存存储错误：{0}")]
 struct MemErr(&'static str);
-struct MemSink(Mutex<(BTreeMap<Key, Val>, Vec<(Key, Val, UnixMillis)>)>);
+struct MemSink(Mutex<(BTreeMap<Key, Val>, Vec<(Key, Val, Ms)>)>);
 impl VersionSink<Key, Val> for MemSink {
     type Error = MemErr;
-    fn current(&self, k: &Key, _: UnixMillis) -> Ready<Result<Option<Val>, MemErr>> {
+    fn current(&self, k: &Key, _: Ms) -> impl Future<Output = Sr<Option<Val>>> + Send {
         ready(Ok(lock(&self.0).0.get(k).copied()))
     }
-    fn write(&self, k: Key, v: Val, at: UnixMillis) -> Ready<Result<(), MemErr>> {
+    fn write(&self, k: Key, v: Val, at: Ms) -> impl Future<Output = Sr<()>> + Send {
         let mut g = lock(&self.0);
         g.0.insert(k.clone(), v);
         g.1.push((k, v, at));
@@ -142,48 +149,45 @@ impl VersionSink<Key, Val> for MemSink {
     }
 }
 #[derive(Default)]
-struct MemPv(Mutex<Vec<OffVer>>);
+struct MemPv(Mutex<Vec<Ov>>);
 impl PriceVersions for MemPv {
     type Error = MemErr;
-    fn insert_official(&self, v: OffVer) -> PvRes<()> {
+    fn insert_official(&self, v: Ov) -> impl Future<Output = Pv<()>> + Send {
         let mut g = lock(&self.0);
-        let same = |r: &OffVer| {
+        let same = |r: &Ov| {
             r.platform == v.platform && r.model == v.model && r.effective_at == v.effective_at
         };
         if g.iter().any(same) {
-            return ready(Err(PriceVersionError::Rejected(
-                PriceVersionRejection::DuplicateEffectiveAt,
-            )));
+            return ready(Err(Pve::Rejected(Pvr::DuplicateEffectiveAt)));
         }
         g.push(v);
         ready(Ok(()))
     }
-    fn official_at(&self, p: &PlatformId, m: &ModelId, at: UnixMillis) -> PvRes<OffVer> {
+    fn official_at(&self, p: &Pid, m: &Mid, at: Ms) -> impl Future<Output = Pv<Ov>> + Send {
         let found = lock(&self.0)
             .iter()
             .filter(|r| &r.platform == p && &r.model == m && r.effective_at <= at)
             .max_by_key(|r| r.effective_at)
             .cloned();
-        let miss = PriceVersionError::Rejected(PriceVersionRejection::NoEffectiveVersion);
-        ready(found.ok_or(miss))
+        ready(found.ok_or(Pve::Rejected(Pvr::NoEffectiveVersion)))
     }
-    fn insert_discount(&self, _: DiscVer) -> PvRes<()> {
+    fn insert_discount(&self, _: Dv) -> impl Future<Output = Pv<()>> + Send {
         unused()
     }
-    fn discount_at(&self, _: &ChannelId, _: &DiscountScope, _: UnixMillis) -> PvRes<DiscVer> {
+    fn discount_at(&self, _: &Cid, _: &Ds, _: Ms) -> impl Future<Output = Pv<Dv>> + Send {
         unused()
     }
-    fn insert_selling(&self, _: SellVer) -> PvRes<()> {
+    fn insert_selling(&self, _: Sv) -> impl Future<Output = Pv<()>> + Send {
         unused()
     }
-    fn selling_at(&self, _: &ChannelId, _: &ModelId, _: UnixMillis) -> PvRes<SellVer> {
+    fn selling_at(&self, _: &Cid, _: &Mid, _: Ms) -> impl Future<Output = Pv<Sv>> + Send {
         unused()
     }
 }
-
 #[test]
 fn fixture_parses_all_models_and_token_price_categories() -> TestResult {
-    assert_eq!((OPENAI_PLATFORM_ID, OPENAI_SOURCE_ID), ("openai", "openai-official"));
+    assert_eq!(OPENAI_PLATFORM_ID, "openai");
+    assert_eq!(OPENAI_SOURCE_ID, "openai-official");
     assert!(OPENAI_PRICING_URL.starts_with("https://developers.openai.com/"));
     let parsed = parse_official_pricing(FIXTURE)?;
     assert_eq!(parsed.len(), 29);
@@ -192,35 +196,38 @@ fn fixture_parses_all_models_and_token_price_categories() -> TestResult {
         assert_eq!(parsed.get(&Key::new(name)?), Some(&expected), "{name}");
     }
     for (name, [input, cached, output]) in SIMPLE_EXPECTED {
-        assert_eq!(parsed.get(&Key::new(name)?), Some(&simple(input, cached, output)), "{name}");
+        let want = simple(input, cached, output);
+        assert_eq!(parsed.get(&Key::new(name)?), Some(&want), "{name}");
     }
     let batch = "\nBatch\n\n### Batch pricing data\n| Model | Input | Output | Cached input |\n\
 | --- | --- | --- | --- |\n| gpt-4o | $1.25 | $5.00 | - |\n";
-    assert_eq!(parse_official_pricing(&format!("{FIXTURE}{batch}"))?, parsed);
+    let with_batch = format!("{FIXTURE}{batch}");
+    assert_eq!(parse_official_pricing(&with_batch)?, parsed);
     Ok(())
 }
-
 #[test]
 fn rejects_unknown_columns_units_and_missing_or_non_positive_prices() -> TestResult {
-    let p = parse_official_pricing;
-    let row_err = |r: &str| p(&format!("{HEAD}{r}\n"));
+    use ParseError as Pe;
+    let row = |r: &str| format!("{HEAD}{r}\n");
     let extra_tbl = "| Model | Input | Output | Cached input | Tier |\n\
 | --- | --- | --- | --- | --- |\n| gpt-4o | $2.50 | $10.00 | $1.25 | std |\n";
     let miss_tbl = "| Model | Input | Output |\n| --- | --- | --- |\n| o3 | $2 | $8 |\n";
     let (extra, missing) = (format!("{SEC}{extra_tbl}"), format!("{SEC}{miss_tbl}"));
-    let row = "| gpt-4o | $2.50 | $10.00 | $1.25 |\n";
+    let ok_row = "| gpt-4o | $2.50 | $10.00 | $1.25 |\n";
     let bad_unit = FIXTURE.replace("Prices per 1M tokens.", "Prices per 1K tokens.");
-    assert!(matches!(p(&extra), Err(ParseError::UnknownColumn(_, _))));
-    assert!(matches!(p(&missing), Err(ParseError::MissingColumn(_, _))));
-    assert!(matches!(p(&bad_unit), Err(ParseError::UnknownUnit(_))));
-    let bad_model = "| gpt-4o (beta) | $2.50 | $10.00 | $1.25 |";
-    assert!(matches!(row_err(bad_model), Err(ParseError::InvalidModel(_, _))));
-    assert!(matches!(row_err(&format!("{row}extra")), Err(ParseError::UnexpectedLine(_, _))));
-    assert!(matches!(row_err(&format!("{row}{row}")), Err(ParseError::DuplicateModel(_, _))));
-    let short_row = "| gpt-4o | $2.50 | $10.00 |";
-    assert!(matches!(row_err(short_row), Err(ParseError::ColumnCountMismatch(_, 4, 3))));
-    assert!(matches!(p("# Pricing\n"), Err(ParseError::MissingSection(_))));
-    for bad_row in [
+    chk(&extra, |e| matches!(e, Pe::UnknownColumn(_, _)));
+    chk(&missing, |e| matches!(e, Pe::MissingColumn(_, _)));
+    chk(&bad_unit, |e| matches!(e, Pe::UnknownUnit(_)));
+    let bad_m = row("| gpt-4o (beta) | $2.50 | $10.00 | $1.25 |");
+    let ext_ln = row(&format!("{ok_row}extra"));
+    let dup_ln = row(&format!("{ok_row}{ok_row}"));
+    let sr = row("| gpt-4o | $2.50 | $10.00 |");
+    chk(&bad_m, |e| matches!(e, Pe::InvalidModel(_, _)));
+    chk(&ext_ln, |e| matches!(e, Pe::UnexpectedLine(_, _)));
+    chk(&dup_ln, |e| matches!(e, Pe::DuplicateModel(_, _)));
+    chk(&sr, |e| matches!(e, Pe::ColumnCountMismatch(_, 4, 3)));
+    chk("# Pricing\n", |e| matches!(e, Pe::MissingSection(_)));
+    for r in [
         "| tts-1 | $15.00 / 1M characters | $1.00 | - |",
         "| gpt-4o | €2.50 | $10.00 | $1.25 |",
         "| gpt-4o | - | $10.00 | $1.25 |",
@@ -233,7 +240,7 @@ fn rejects_unknown_columns_units_and_missing_or_non_positive_prices() -> TestRes
         "| gpt-4o | $0.0000000001 | $10.00 | $1.25 |",
         "| gpt-4o |  | $10.00 | $1.25 |",
     ] {
-        assert!(matches!(row_err(bad_row), Err(ParseError::InvalidPrice(_, _, _))));
+        chk(&row(r), |e| matches!(e, Pe::InvalidPrice(_, _, _)));
     }
     run(async {
         let id = SourceId::new(OPENAI_SOURCE_ID)?;
@@ -242,65 +249,67 @@ fn rejects_unknown_columns_units_and_missing_or_non_positive_prices() -> TestRes
         Ok(())
     })
 }
-
 #[test]
 fn run_once_skips_unchanged_writes_only_changed_and_reports_failures() -> TestResult {
+    use FailureReason as Fr;
+    use SourceError as Se;
     run(async {
         let initial = parse_official_pricing(FIXTURE)?;
         let edited = FIXTURE.replace(
             "| gpt-4o-mini | $0.15 | $0.60 | $0.075 |",
             "| gpt-4o-mini | $0.15 | $0.70 | $0.075 |",
         );
-        let q = seq(vec![
+        let q = Mutex::new(VecDeque::from([
             Ok(FIXTURE.to_owned()),
             Ok(format!("{edited}| gpt-4o-next | $1.00 | $4.00 | $0.25 |\n")),
             Ok(format!("{HEAD}| gpt-4o | $0.00 | $10.00 | $1.25 |\n")),
             Err("http 503".to_owned()),
-        ]);
+        ]));
         let src = OpenAiPricingSource::new(SourceId::new(OPENAI_SOURCE_ID)?, || ready(pop(&q)));
         let sink = MemSink(Mutex::new((initial, Vec::new())));
         let (fs, clk) = (RecordingFailureSink::new(), FixedClock(Mutex::new(1_000)));
-        assert_eq!(run_once(&src, &sink, &fs, &clk).await, RunOutcome::Unchanged { checked: 29 });
+        assert_eq!(run_once(&src, &sink, &fs, &clk).await, unch(29));
         assert!(lock(&sink.0).1.is_empty() && fs.take().is_empty());
         *lock(&clk.0) = 2_000;
         assert_eq!(run_once(&src, &sink, &fs, &clk).await, written(2, 28)?);
         let want = vec![
-            (Key::new("gpt-4o-mini")?, simple(150, 75, 700), UnixMillis(2_000)),
-            (Key::new("gpt-4o-next")?, simple(1_000, 250, 4_000), UnixMillis(2_000)),
+            rec("gpt-4o-mini", simple(150, 75, 700), 2_000)?,
+            rec("gpt-4o-next", simple(1_000, 250, 4_000), 2_000)?,
         ];
         assert_eq!(lock(&sink.0).1, want);
         *lock(&clk.0) = 3_000;
         assert_eq!(run_once(&src, &sink, &fs, &clk).await, RunOutcome::Failed);
         let f1 = fs.take();
         assert_eq!((lock(&sink.0).1.len(), f1.len()), (2, 1));
-        assert!(matches!(f1[0].reason, FailureReason::Source(SourceError::Parse(_))));
+        assert!(matches!(f1[0].reason, Fr::Source(Se::Parse(_))));
         *lock(&clk.0) = 4_000;
         assert_eq!(run_once(&src, &sink, &fs, &clk).await, RunOutcome::Failed);
         let f2 = fs.take();
-        let want_err = FailureReason::Source(SourceError::Fetch("http 503".to_owned()));
-        assert_eq!((lock(&sink.0).1.len(), f2.len(), &f2[0].reason), (2, 1, &want_err));
+        let want_err = Fr::Source(Se::Fetch("http 503".to_owned()));
+        assert_eq!((lock(&sink.0).1.len(), f2.len()), (2, 1));
+        assert_eq!(f2[0].reason, want_err);
         Ok(())
     })
 }
-
 #[test]
 fn official_price_sink_bridges_price_versions_and_rejects_lossy_categories() -> TestResult {
-    use LossyPriceError::UnsupportedCategories;
+    use FailureReason as Fr;
+    use LossyPriceError::UnsupportedCategories as Uc;
     use OfficialSinkError::Lossy;
-    let e1 = OfficialPriceSink::new(MemPv::default(), VersionOrigin(String::new()));
-    let e2 = OfficialPriceSink::new(MemPv::default(), VersionOrigin("a\0b".to_owned()));
-    assert_eq!(e1.err(), Some(ConfigError::EmptyOrigin));
-    assert_eq!(e2.err(), Some(ConfigError::NulInOrigin));
+    let empty_res = OfficialPriceSink::new(MemPv::default(), VersionOrigin(String::new()));
+    let nul_res = OfficialPriceSink::new(MemPv::default(), VersionOrigin("a\0b".to_owned()));
+    assert_eq!(empty_res.err(), Some(ConfigError::EmptyOrigin));
+    assert_eq!(nul_res.err(), Some(ConfigError::NulInOrigin));
     run(async {
         let rows = "| gpt-4o | $2.50 | $10.00 | $1.25 |\n\
 | gpt-4o-mini | $0.15 | $0.60 | $0.075 |\n| o3-pro | $20.00 | $80.00 | - |\n";
         let base = format!("{HEAD}{rows}");
-        let q = seq(vec![
+        let q = Mutex::new(VecDeque::from([
             Ok(base.clone()),
             Ok(base.clone()),
             Ok(base.replace("$10.00", "$12.00")),
             Ok(FIXTURE.to_owned()),
-        ]);
+        ]));
         let src = OpenAiPricingSource::new(SourceId::new(OPENAI_SOURCE_ID)?, || ready(pop(&q)));
         let origin = VersionOrigin("openai-pricing-md".to_owned());
         let sink = OfficialPriceSink::new(MemPv::default(), origin)?;
@@ -308,22 +317,22 @@ fn official_price_sink_bridges_price_versions_and_rejects_lossy_categories() -> 
         assert_eq!(run_once(&src, &sink, &fs, &clk).await, written(3, 0)?);
         assert_eq!(lock(&sink.store().0).len(), 3);
         *lock(&clk.0) = 20_000;
-        assert_eq!(run_once(&src, &sink, &fs, &clk).await, RunOutcome::Unchanged { checked: 3 });
+        assert_eq!(run_once(&src, &sink, &fs, &clk).await, unch(3));
         assert_eq!(lock(&sink.store().0).len(), 3);
         *lock(&clk.0) = 30_000;
         assert_eq!(run_once(&src, &sink, &fs, &clk).await, written(1, 2)?);
         let out = lock(&sink.store().0).clone();
         assert_eq!(out.len(), 4);
-        assert_eq!(
-            (out[3].platform.0.as_str(), out[3].model.0.as_str(), out[3].prices.output),
-            ("openai", "gpt-4o", usd(12_000))
-        );
+        let last = &out[3];
+        assert_eq!(last.platform.0, "openai");
+        assert_eq!(last.model.0, "gpt-4o");
+        assert_eq!(last.prices.output, usd(12_000));
         assert!(fs.take().is_empty());
         *lock(&clk.0) = 40_000;
         assert_eq!(run_once(&src, &sink, &fs, &clk).await, RunOutcome::Failed);
         let lossy = fs.take();
         assert_eq!(lossy.len(), 1);
-        assert!(matches!(lossy[0].reason, FailureReason::Store(Lossy(_, UnsupportedCategories))));
+        assert!(matches!(lossy[0].reason, Fr::Store(Lossy(_, Uc))));
         Ok(())
     })
 }
