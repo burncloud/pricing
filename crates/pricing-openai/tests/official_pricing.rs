@@ -263,7 +263,9 @@ fn run_once_skips_unchanged_writes_only_changed_and_reports_failures() -> TestRe
         let edited = edited.trim_end();
         let q = Mutex::new(VecDeque::from([
             Ok(FIXTURE.to_owned()),
-            Ok(format!("{edited}\n| gpt-4o-next | $1.00 | $4.00 | $0.25 |\n")),
+            Ok(format!(
+                "{edited}\n| gpt-4o-next | $1.00 | $4.00 | $0.25 |\n"
+            )),
             Ok(format!("{HEAD}| gpt-4o | $0.00 | $10.00 | $1.25 |\n")),
             Err("http 503".to_owned()),
         ]));
