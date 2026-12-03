@@ -254,3 +254,16 @@ pub fn parse_official_pricing(
     }
     Ok(prices)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{cell, ParseError};
+
+    #[test]
+    fn cell_reports_expected_column_count_when_out_of_bounds() {
+        assert_eq!(
+            cell(&["gpt-4o"], 2, 7),
+            Err(ParseError::ColumnCountMismatch(7, 3, 1))
+        );
+    }
+}
