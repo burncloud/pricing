@@ -68,10 +68,8 @@ impl Clk {
         Self::new(start, &[], None)
     }
     fn new(start: u64, jitters: &[u64], entered: Option<Arc<Notify>>) -> Self {
-        Self(
-            Mutex::new((start, Vec::new(), jitters.iter().copied().collect())),
-            entered,
-        )
+        let q = jitters.iter().copied().collect();
+        Self(Mutex::new((start, Vec::new(), q)), entered)
     }
     fn advance(&self, delta: u64) {
         self.0.lock().expect("clk").0 += delta;
@@ -413,19 +411,16 @@ fn scheduled_stops_while_waiting_for_next_tick() {
         let entered = Arc::new(Notify::new());
         let clk = Clk::new(10_000, &[], Some(Arc::clone(&entered)));
         let (ctrl, stop) = stop_channel();
-        let src = Src::new(
-            "openai",
-            &clk,
-            None,
-            vec![step(&[("gpt-5", 1_000)], 0, false)],
-        );
+        let steps = vec![step(&[("gpt-5", 1_000)], 0, false)];
+        let src = Src::new("openai", &clk, None, steps);
         let stopper = tokio::spawn(async move {
             entered.notified().await;
             ctrl.stop();
         });
         let (res, sink, _) = sched(&src, &clk, 5_000, &stop).await;
-        stopper.await.expect("join");
         assert_eq!(res.expect("ok"), rep(1, 1, 0, 0));
+        assert!(stop.is_stopped());
+        stopper.await.expect("join");
         assert_eq!(src.run_times(), [ms(10_000)]);
         assert_eq!(clk.deadlines(), [ms(15_000)]);
         assert_eq!(sink.writes(), [("gpt-5", 1_000, ms(10_000))]);
@@ -438,12 +433,8 @@ fn scheduled_returns_clock_overflow_error() {
         let start = u64::MAX - 500;
         let clk = Clk::at(start);
         let (_ctrl, stop) = stop_channel();
-        let src = Src::new(
-            "openai",
-            &clk,
-            None,
-            vec![step(&[("gpt-5", 100)], 0, false)],
-        );
+        let steps = vec![step(&[("gpt-5", 100)], 0, false)];
+        let src = Src::new("openai", &clk, None, steps);
         let (res, _, _) = sched(&src, &clk, 1_000, &stop).await;
         let want = ScheduleError::ClockOverflow {
             scheduled_at: ms(start),

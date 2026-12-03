@@ -61,6 +61,7 @@ pub fn stop_channel() -> (StopController, StopSignal) {
 ///
 /// `ClockOverflow` 表示计算下一次计划触发时刻时发生 `UnixMillis` 溢出，携带上次计划时刻 `scheduled_at` 与调度间隔 `interval`。
 #[allow(missing_docs, reason = "变体说明写在枚举文档里")]
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ScheduleError {
     #[error("下次触发时刻溢出：{}+{} ms", scheduled_at.0, interval.as_millis())]
@@ -71,6 +72,7 @@ pub enum ScheduleError {
 }
 
 /// 定时调度结束时的轮次统计。
+#[non_exhaustive]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ScheduleReport {
     /// 已完成的总轮次。
@@ -102,11 +104,7 @@ async fn report_failure<E, Fail: FailureSink<E>>(
     at: UnixMillis,
     reason: FailureReason<E>,
 ) -> RunOutcome {
-    let failure = FetchFailure {
-        source: source.clone(),
-        at,
-        reason,
-    };
+    let failure = FetchFailure::new(source.clone(), at, reason);
     failure_sink.report(failure).await;
     RunOutcome::Failed
 }

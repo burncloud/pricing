@@ -8,6 +8,7 @@ use kernel::model::UnixMillis;
 ///
 /// `ZeroInterval` 是调度间隔为 0。`EmptySourceId` 是抓取源标识为空或只含空白字符。`NulInSourceId` 是抓取源标识包含空字符。
 #[allow(missing_docs, reason = "变体说明写在枚举文档里")]
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
     #[error("调度间隔不能为 0")]
@@ -85,6 +86,7 @@ impl fmt::Display for SourceId {
 ///
 /// `Fetch` 是拉取远端公开页面或接口失败。`Parse` 是解析远端数据失败，包括遇到未知或会被丢弃的字段。
 #[allow(missing_docs, reason = "变体说明写在枚举文档里")]
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SourceError {
     #[error("抓取失败：{0}")]
@@ -97,6 +99,7 @@ pub enum SourceError {
 ///
 /// `Source` 是拉取或解析远端数据失败，携带原始 [`SourceError`]。`Store` 是写入端读取当前版本或写入新版本失败。
 #[allow(missing_docs, reason = "变体说明写在枚举文档里")]
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FailureReason<E> {
     #[error(transparent)]
@@ -106,6 +109,7 @@ pub enum FailureReason<E> {
 }
 
 /// 单次运行失败后转交给失败出口的完整记录。
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchFailure<E> {
     /// 产生失败的抓取源标识。
@@ -116,12 +120,21 @@ pub struct FetchFailure<E> {
     pub reason: FailureReason<E>,
 }
 
+impl<E> FetchFailure<E> {
+    /// 构造一次抓取失败记录。
+    #[must_use]
+    pub const fn new(source: SourceId, at: UnixMillis, reason: FailureReason<E>) -> Self {
+        Self { source, at, reason }
+    }
+}
+
 /// 单次抓取运行的结局。
 ///
 /// `Written` 表示抓取成功且写入了至少一条变动版本，`written` 保证大于 0，`unchanged` 为与当前生效版本一致而跳过的条数。
 /// `Unchanged` 表示抓取成功但未写入，`checked` 为本次比对的条目数。
 /// `Failed` 表示抓取、解析或写入失败，具体原因已交给失败出口。
 #[allow(missing_docs, reason = "变体说明写在枚举文档里")]
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunOutcome {
     Written {
