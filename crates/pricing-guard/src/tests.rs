@@ -204,7 +204,10 @@ fn table_pass_fetch_failed_mapping_missing_and_first_fetch() {
 
 #[test]
 fn table_price_change_boundaries_drops_and_custom_thresholds() {
-    let (t1, t50, t200, t10k) = (pct(1), ChangeThreshold::default(), pct(200), pct(10_000));
+    let low = pct(1);
+    let mid = ChangeThreshold::default();
+    let wide = pct(200);
+    let cap = pct(10_000);
     let one = 1_000_000_000;
     let base = usd(one, one, one);
     let m = MappingStatus::Mapped;
@@ -215,53 +218,53 @@ fn table_price_change_boundaries_drops_and_custom_thresholds() {
             "one_nano_below_up_and_down_50_percent",
             Some(base),
             Some(usd(1_499_999_999, 500_000_001, one)),
-            t50,
+            mid,
         ),
         block(
             "exact_up_50_percent_input",
-            ok_in(Some(base), Some(usd(1_500_000_000, one, one)), m, t50),
-            [chg(inp, one, 1_500_000_000, t50)],
+            ok_in(Some(base), Some(usd(1_500_000_000, one, one)), m, mid),
+            [chg(inp, one, 1_500_000_000, mid)],
         ),
         block(
             "exact_down_50_percent_cached_input",
-            ok_in(Some(base), Some(usd(one, 500_000_000, one)), m, t50),
-            [chg(cad, one, 500_000_000, t50)],
+            ok_in(Some(base), Some(usd(one, 500_000_000, one)), m, mid),
+            [chg(cad, one, 500_000_000, mid)],
         ),
         block(
             "strictly_above_50_percent_output",
-            ok_in(Some(base), Some(usd(one, one, 1_500_000_001)), m, t50),
-            [chg(out, one, 1_500_000_001, t50)],
+            ok_in(Some(base), Some(usd(one, one, 1_500_000_001)), m, mid),
+            [chg(out, one, 1_500_000_001, mid)],
         ),
         block(
             "strictly_below_down_50_percent_output",
-            ok_in(Some(base), Some(usd(one, one, 499_999_999)), m, t50),
-            [chg(out, one, 499_999_999, t50)],
+            ok_in(Some(base), Some(usd(one, one, 499_999_999)), m, mid),
+            [chg(out, one, 499_999_999, mid)],
         ),
         pass(
             "indivisible_101_at_50_percent_diff_50_passes",
             Some(usd(101, 101, 101)),
             Some(usd(151, 51, 101)),
-            t50,
+            mid,
         ),
         block(
             "indivisible_101_at_50_percent_diff_51_blocks",
-            ok_in(Some(usd(101, 101, 101)), Some(usd(152, 50, 101)), m, t50),
-            [chg(inp, 101, 152, t50), chg(cad, 101, 50, t50)],
+            ok_in(Some(usd(101, 101, 101)), Some(usd(152, 50, 101)), m, mid),
+            [chg(inp, 101, 152, mid), chg(cad, 101, 50, mid)],
         ),
         block(
             "min_threshold_1_percent_boundary",
-            ok_in(Some(usd(101, 100, 100)), Some(usd(102, 101, 99)), m, t1),
-            [chg(cad, 100, 101, t1), chg(out, 100, 99, t1)],
+            ok_in(Some(usd(101, 100, 100)), Some(usd(102, 101, 99)), m, low),
+            [chg(cad, 100, 101, low), chg(out, 100, 99, low)],
         ),
         block(
             "high_threshold_200_percent_allows_drop_and_299",
-            ok_in(Some(usd(100, 100, 100)), Some(usd(299, 1, 300)), m, t200),
-            [chg(out, 100, 300, t200)],
+            ok_in(Some(usd(100, 100, 100)), Some(usd(299, 1, 300)), m, wide),
+            [chg(out, 100, 300, wide)],
         ),
         block(
             "max_threshold_10000_percent_boundary",
-            ok_in(Some(usd(1, 1, 1)), Some(usd(100, 101, 1)), m, t10k),
-            [chg(cad, 1, 101, t10k)],
+            ok_in(Some(usd(1, 1, 1)), Some(usd(100, 101, 1)), m, cap),
+            [chg(cad, 1, 101, cap)],
         ),
     ];
     run_cases(&cases);

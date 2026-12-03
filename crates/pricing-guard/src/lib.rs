@@ -26,20 +26,18 @@ mod tests;
 const PERCENT_SCALE: u128 = 100;
 
 /// 构造 [`ChangeThreshold`] 失败的错误原因。
+///
+/// - `Zero`：阈值为 0 个百分点（`0%` 会拦截未变动的价格）。
+/// - `ExceedsMax`：阈值超过允许的最大百分点上限，`value` 为调用方传入的非法百分点，
+///   `max` 为允许的最大百分点（[`ChangeThreshold::MAX_PERCENT`]）。
+#[allow(missing_docs, reason = "变体说明写在枚举文档里")]
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ThresholdError {
-    /// 阈值为 0 个百分点（`0%` 会拦截未变动的价格）。
     #[error("突变阈值不能为 0")]
     Zero,
-    /// 阈值超过允许的最大百分点上限。
     #[error("突变阈值 {value}% 超出允许上限 {max}%")]
-    ExceedsMax {
-        /// 调用方传入的非法百分点。
-        value: u64,
-        /// 允许的最大百分点（[`ChangeThreshold::MAX_PERCENT`]）。
-        max: u64,
-    },
+    ExceedsMax { value: u64, max: u64 },
 }
 
 /// 价格突变拦截阈值，单位为整数百分点。
@@ -90,34 +88,40 @@ impl Default for ChangeThreshold {
 }
 
 /// 本次价格抓取的结果状态。
+///
+/// - `Succeeded`：抓取成功。
+/// - `Failed`：抓取失败。
+#[allow(missing_docs, reason = "变体说明写在枚举文档里")]
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FetchStatus {
-    /// 抓取成功。
     Succeeded,
-    /// 抓取失败。
     Failed,
 }
 
 /// 价格条目的映射结果状态。
+///
+/// - `Mapped`：已成功映射到目标模型或渠道条目。
+/// - `Failed`：映射失败。
+#[allow(missing_docs, reason = "变体说明写在枚举文档里")]
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MappingStatus {
-    /// 已成功映射到目标模型或渠道条目。
     Mapped,
-    /// 映射失败。
     Failed,
 }
 
 /// 三类 token 单价类别，固定检查顺序为 `Input`、`CachedInput`、`Output`。
+///
+/// - `Input`：不含缓存命中的输入 token 单价。
+/// - `CachedInput`：命中缓存的输入 token 单价。
+/// - `Output`：输出 token 单价。
+#[allow(missing_docs, reason = "变体说明写在枚举文档里")]
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PriceKind {
-    /// 不含缓存命中的输入 token 单价。
     Input,
-    /// 命中缓存的输入 token 单价。
     CachedInput,
-    /// 输出 token 单价。
     Output,
 }
 
@@ -171,6 +175,16 @@ impl GuardInput {
 
 /// 异常检测拦截原因。
 ///
+/// 变体与字段说明：
+/// - `FetchFailed`：抓取失败；短路后不再判定其余规则。
+/// - `MappingFailed`：模型或价格条目映射失败。
+/// - `MissingPrice`：抓取成功但缺少新价。
+/// - `ZeroPrice { kind }`：新价中 `kind` 类别的单价为 0 纳单位。
+/// - `CurrencyMismatch { kind, previous, current }`：`kind` 类别的新旧单价币种不一致（`previous` 为旧价币种，`current` 为新价币种），无法直接比较变动幅度。
+/// - `ZeroPreviousPrice { kind, current }`：`kind` 类别旧价为 0 纳单位而新价 `current`（严格大于 0）非 0，无法以旧价为分母计算变动幅度。
+/// - `PriceChange { kind, previous, current, threshold }`：`kind` 类别新旧单价（`previous`、`current` 均严格大于 0 纳单位）相对变动幅度达到或超过 `threshold`（`|新价 - 旧价| × 100 >= 旧价 × 阈值`）。
+/// - `PriceChangeOverflow { kind, previous, current, threshold }`：`kind` 类别在计算变动幅度时发生 `u128` 乘法溢出，按安全原则拦截。
+///
 /// 当一次判定同时命中多条规则时，[`Verdict::Block`] 中的原因按固定顺序输出：
 /// 1. [`BlockReason::FetchFailed`]（抓取失败时短路，仅返回该项）；
 /// 2. [`BlockReason::MappingFailed`]；
@@ -179,67 +193,48 @@ impl GuardInput {
 /// 5. 逐类与旧价对比（按 `Input`、`CachedInput`、`Output` 顺序，每类最多输出以下之一）：
 ///    [`BlockReason::CurrencyMismatch`]、[`BlockReason::ZeroPreviousPrice`]、
 ///    [`BlockReason::PriceChange`] 或 [`BlockReason::PriceChangeOverflow`]。
+#[allow(missing_docs, reason = "变体说明写在枚举文档里")]
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockReason {
-    /// 抓取失败；短路后不再判定其余规则。
     FetchFailed,
-    /// 模型或价格条目映射失败。
     MappingFailed,
-    /// 抓取成功但缺少新价。
     MissingPrice,
-    /// 新价中该类单价为 0 纳单位。
     ZeroPrice {
-        /// 为 0 的单价类别。
         kind: PriceKind,
     },
-    /// 同类别新旧单价币种不一致，无法比较变动幅度。
     CurrencyMismatch {
-        /// 币种不一致的单价类别。
         kind: PriceKind,
-        /// 旧价币种。
         previous: Currency,
-        /// 新价币种。
         current: Currency,
     },
-    /// 旧价为 0 纳单位而新价非 0，无法以旧价为分母计算变动幅度。
     ZeroPreviousPrice {
-        /// 触发拦截的单价类别。
         kind: PriceKind,
-        /// 新价（纳单位，严格大于 0）。
         current: u64,
     },
-    /// 新旧单价相对变动幅度达到或超过阈值（`|新价 - 旧价| × 100 >= 旧价 × 阈值`）。
     PriceChange {
-        /// 发生突变的单价类别。
         kind: PriceKind,
-        /// 旧价（纳单位，严格大于 0）。
         previous: u64,
-        /// 新价（纳单位，严格大于 0）。
         current: u64,
-        /// 生效的突变阈值。
         threshold: ChangeThreshold,
     },
-    /// 变动幅度计算发生 `u128` 乘法溢出，按安全原则拦截。
     PriceChangeOverflow {
-        /// 发生溢出的单价类别。
         kind: PriceKind,
-        /// 旧价（纳单位）。
         previous: u64,
-        /// 新价（纳单位）。
         current: u64,
-        /// 生效的突变阈值。
         threshold: ChangeThreshold,
     },
 }
 
 /// 异常检测判定结论。
+///
+/// - `Pass`：所有检查规则均通过。
+/// - `Block(Vec<BlockReason>)`：命中至少一条拦截规则，应沿用旧价；列表非空且顺序固定。
+#[allow(missing_docs, reason = "变体说明写在枚举文档里")]
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// 所有检查规则均通过。
     Pass,
-    /// 命中至少一条拦截规则，应沿用旧价；列表非空且顺序固定。
     Block(Vec<BlockReason>),
 }
 
