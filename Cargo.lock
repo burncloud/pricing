@@ -705,6 +705,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pricing-guard"
+version = "0.1.0"
+dependencies = [
+ "billing",
+ "kernel",
+ "thiserror",
+]
+
+[[package]]
 name = "pricing-openai"
 version = "0.1.0"
 dependencies = [
