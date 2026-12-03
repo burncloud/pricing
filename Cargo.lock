@@ -705,6 +705,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pricing-openai"
+version = "0.1.0"
+dependencies = [
+ "billing",
+ "kernel",
+ "pricing-fetch",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "pricing-postgres"
 version = "0.1.0"
 dependencies = [

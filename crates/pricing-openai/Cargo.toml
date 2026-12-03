@@ -1,0 +1,20 @@
+[package]
+name = "pricing-openai"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "OpenAI 官网价格页解析、抓取源与官网价版本写入适配器。"
+
+[dependencies]
+billing = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
+kernel = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
+pricing-fetch = { path = "../pricing-fetch", version = "=0.1.0" }
+thiserror = "=2.0.21"
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", default-features = false, features = ["rt"] }
+
+[lints]
+workspace = true
