@@ -651,3 +651,13 @@ fn read_selling(row: &sqlx::postgres::PgRow) -> Result<SellingPriceVersion, Stor
         discount: DiscountVersionId(text_required(row, "discount")?),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{read_scope, StoreError};
+
+    #[test]
+    fn read_scope_rejects_empty_model_name() {
+        assert!(matches!(read_scope("model", ""), Err(StoreError::Corrupt)));
+    }
+}

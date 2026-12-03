@@ -328,6 +328,7 @@ fn official_price_sink_bridges_price_versions_and_rejects_lossy_categories() -> 
         let out = lock(&sink.store().0).clone();
         assert_eq!(out.len(), 4);
         let last = &out[3];
+        assert_eq!(last.id.0, "openai:gpt-4o:30000");
         assert_eq!(last.platform.0, "openai");
         assert_eq!(last.model.0, "gpt-4o");
         assert_eq!(last.prices.output, usd(12_000));
@@ -339,4 +340,119 @@ fn official_price_sink_bridges_price_versions_and_rejects_lossy_categories() -> 
         assert!(matches!(lossy[0].reason, Fr::Store(Lossy(_, Uc))));
         Ok(())
     })
+}
+#[test]
+fn model_key_formatting_and_to_token_prices_reject_each_lossy_and_mixed_case() -> TestResult {
+    let key = Key::new("gpt-4o")?;
+    assert_eq!(key.as_str(), "gpt-4o");
+    assert_eq!(key.to_string(), "gpt-4o");
+    let cny = |milli: u64| Money {
+        currency: Currency::Cny,
+        minor_units: milli * 1_000_000,
+    };
+    let only_long = Val::new(ctx([100, 10, 200, 0, 0]), Some(ctx([200, 20, 400, 0, 0])));
+    let with_half_hour = Val::new(ctx([100, 10, 200, 50, 0]), None);
+    let with_twelve_hour = Val::new(ctx([100, 10, 200, 0, 80]), None);
+    for lossy in [only_long, with_half_hour, with_twelve_hour] {
+        assert_eq!(
+            lossy.to_token_prices(),
+            Err(LossyPriceError::UnsupportedCategories)
+        );
+    }
+    let mixed_cached = Val::new(
+        ContextTokenPrices::new(usd(100), Some(cny(10)), usd(200), None, None),
+        None,
+    );
+    let mixed_output = Val::new(
+        ContextTokenPrices::new(usd(100), Some(usd(10)), cny(200), None, None),
+        None,
+    );
+    for mixed in [mixed_cached, mixed_output] {
+        assert_eq!(mixed.to_token_prices(), Err(LossyPriceError::MixedCurrency));
+    }
+    let ok = Val::new(
+        ContextTokenPrices::new(usd(100), None, usd(200), None, None),
+        None,
+    )
+    .to_token_prices()?;
+    assert_eq!(
+        (ok.input, ok.cached_input, ok.output),
+        (usd(100), usd(0), usd(200))
+    );
+    Ok(())
+}
+#[test]
+fn parse_usd_precision_bounds_and_malformed_digits() -> TestResult {
+    let row = |r: &str| format!("{HEAD}{r}\n");
+    let parsed = parse_official_pricing(&row("| gpt-4o | $0.000000001 | $1.123456789 | - |"))?;
+    let got = parsed.get(&Key::new("gpt-4o")?).ok_or("missing gpt-4o")?;
+    assert_eq!(got.standard.input.minor_units, 1);
+    assert_eq!(got.standard.output.minor_units, 1_123_456_789);
+    assert_eq!(got.standard.cached_input, None);
+    for raw in ["$1.", "$1.0000000001", "$.50", "$+1.50", "$1.5a"] {
+        let input = row(&format!("| gpt-4o | {raw} | $10.00 | $1.25 |"));
+        assert_eq!(
+            parse_official_pricing(&input),
+            Err(ParseError::InvalidPrice(8, "Input", raw.to_owned())),
+            "{raw}"
+        );
+    }
+    Ok(())
+}
+#[test]
+fn parser_checks_separators_section_order_batch_guard_and_exact_line_numbers() -> TestResult {
+    let ok_row = "| gpt-4o | $2.50 | $10.00 | $1.25 |\n";
+    let hdr = "| Model | Input | Output | Cached input |\n";
+    let aligned = format!("{SEC}{hdr}| :--- | ---: | :---: | --- |\n{ok_row}");
+    assert_eq!(parse_official_pricing(&aligned)?.len(), 1);
+    let pre_standard = format!(
+        "Standard\nFlagship models\nPrices per 1M tokens.\n### Standard pricing data\n\n\
+{hdr}| --- | --- | --- | --- |\n{ok_row}"
+    );
+    assert_eq!(
+        parse_official_pricing(&pre_standard),
+        Err(ParseError::MissingSection("Standard"))
+    );
+    assert_eq!(
+        parse_official_pricing(&format!("{SEC}Batch\n")),
+        Err(ParseError::UnexpectedLine(6, "Batch".to_owned()))
+    );
+    let extra = format!(
+        "{SEC}| Model | Input | Output | Cached input | Tier |\n\
+| --- | --- | --- | --- | --- |\n| gpt-4o | $2.50 | $10.00 | $1.25 | std |\n"
+    );
+    assert_eq!(
+        parse_official_pricing(&extra),
+        Err(ParseError::UnknownColumn(6, "Tier".to_owned()))
+    );
+    assert_eq!(
+        parse_official_pricing(&format!("{SEC}{hdr}not-a-sep\n{ok_row}")),
+        Err(ParseError::UnexpectedLine(7, "not-a-sep".to_owned()))
+    );
+    assert_eq!(
+        parse_official_pricing(&format!("{SEC}{hdr}| --- | --- | --- |\n{ok_row}")),
+        Err(ParseError::ColumnCountMismatch(7, 4, 3))
+    );
+    for sep in ["| ::: | --- | --- | --- |", "| -x- | --- | --- | --- |"] {
+        assert_eq!(
+            parse_official_pricing(&format!("{SEC}{hdr}{sep}\n{ok_row}")),
+            Err(ParseError::UnexpectedLine(7, sep.to_owned())),
+            "{sep}"
+        );
+    }
+    assert_eq!(
+        parse_official_pricing(&format!("{HEAD}{ok_row}extra\n")),
+        Err(ParseError::UnexpectedLine(9, "extra".to_owned()))
+    );
+    assert_eq!(
+        parse_official_pricing(&format!(
+            "{HEAD}| gpt-4o (beta) | $2.50 | $10.00 | $1.25 |\n"
+        )),
+        Err(ParseError::InvalidModel(8, "gpt-4o (beta)".to_owned()))
+    );
+    assert_eq!(
+        parse_official_pricing(&format!("{HEAD}{ok_row}{ok_row}")),
+        Err(ParseError::DuplicateModel(9, "gpt-4o".to_owned()))
+    );
+    Ok(())
 }

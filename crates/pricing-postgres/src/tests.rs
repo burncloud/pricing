@@ -1421,3 +1421,117 @@ fn selling_times_are_read_after_both_versions() {
         assert_eq!(selling_row(&store, &channel, &model, 200).await, later);
     });
 }
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn run_pg(future: impl Future<Output = TestResult>) -> TestResult {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_io()
+        .enable_time()
+        .build()?
+        .block_on(future)
+}
+
+async fn fresh_store() -> Result<PostgresPriceVersions, Box<dyn std::error::Error>> {
+    let store = PostgresPriceVersions::new(
+        crate::testdb::schema_pool(&crate::testdb::database_url()).await,
+    );
+    store.migrate().await?;
+    Ok(store)
+}
+
+fn assert_err_code<T: std::fmt::Debug>(
+    result: Result<T, PriceVersionError<StoreError>>,
+    expected: &str,
+) {
+    match result {
+        Ok(value) => panic!("expected {expected}, got Ok({value:?})"),
+        Err(error) => assert_eq!(code(&error), expected),
+    }
+}
+
+fn pv_ok<T>(result: Result<T, PriceVersionError<StoreError>>) -> Result<T, String> {
+    result.map_err(|error| format!("{error:?}"))
+}
+
+#[test]
+fn other_unique_constraint_maps_to_database_error() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        sqlx::query(
+            "ALTER TABLE official_price_versions ADD CONSTRAINT official_origin_unique UNIQUE (origin)",
+        )
+        .execute(store.pool())
+        .await?;
+        let first = official("o-u1", 100, prices(Currency::Usd, 1, 2, 3));
+        pv_ok(store.insert_official(first).await)?;
+        let second = official("o-u2", 200, prices(Currency::Usd, 1, 2, 3));
+        assert_err_code(store.insert_official(second).await, "database");
+        Ok(())
+    })
+}
+
+#[test]
+fn corrupt_mixed_currencies_on_read_are_rejected() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let row = official("o-mix", 100, prices(Currency::Usd, 1, 2, 3));
+        pv_ok(store.insert_official(row.clone()).await)?;
+        for sql in [
+            "ALTER TABLE official_price_versions DISABLE TRIGGER official_price_versions_reject_update",
+            "ALTER TABLE official_price_versions DROP CONSTRAINT official_price_versions_currency_same_check",
+            "UPDATE official_price_versions SET output_currency = 'CNY' WHERE id = 'o-mix'",
+        ] {
+            sqlx::query(sql).execute(store.pool()).await?;
+        }
+        assert_err_code(
+            store
+                .official_at(&row.platform, &row.model, UnixMillis(100))
+                .await,
+            "corrupt",
+        );
+        sqlx::query(
+            "UPDATE official_price_versions SET input_currency = 'CNY', output_currency = 'USD' WHERE id = 'o-mix'",
+        )
+        .execute(store.pool())
+        .await?;
+        assert_err_code(
+            store
+                .official_at(&row.platform, &row.model, UnixMillis(100))
+                .await,
+            "corrupt",
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn discount_ratio_allows_zero_numerator_and_rejects_corrupt_zero_denominator() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let free = discount("d-zero", DiscountScope::Channel, 100, 0);
+        pv_ok(store.insert_discount(free.clone()).await)?;
+        let got = pv_ok(
+            store
+                .discount_at(&free.channel, &DiscountScope::Channel, UnixMillis(100))
+                .await,
+        )?;
+        assert_eq!(got, free);
+        let bad = discount("d-bad-den", DiscountScope::Channel, 200, 5);
+        pv_ok(store.insert_discount(bad.clone()).await)?;
+        for sql in [
+            "ALTER TABLE discount_versions DISABLE TRIGGER discount_versions_reject_update",
+            "ALTER TABLE discount_versions DROP CONSTRAINT discount_versions_denominator_check",
+            "UPDATE discount_versions SET denominator = 0 WHERE id = 'd-bad-den'",
+        ] {
+            sqlx::query(sql).execute(store.pool()).await?;
+        }
+        assert_err_code(
+            store
+                .discount_at(&bad.channel, &DiscountScope::Channel, UnixMillis(200))
+                .await,
+            "corrupt",
+        );
+        Ok(())
+    })
+}
