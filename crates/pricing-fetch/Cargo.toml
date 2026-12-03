@@ -1,0 +1,19 @@
+[package]
+name = "pricing-fetch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "与平台无关的价格定时抓取框架：单次运行、无变动不写、失败转交与固定间隔调度。"
+
+[dependencies]
+kernel = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
+thiserror = "=2.0.21"
+tokio = { version = "=1.54.1", default-features = false, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "sync"] }
+
+[lints]
+workspace = true
