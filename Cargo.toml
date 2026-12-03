@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/pricing-postgres", "crates/pricing-fetch", "crates/pricing-openai"]
+members = ["crates/pricing-postgres", "crates/pricing-fetch", "crates/pricing-openai", "crates/pricing-guard"]
 
 [workspace.package]
 version = "0.1.0"
