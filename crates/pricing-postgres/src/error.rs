@@ -1,3 +1,7 @@
+use billing::errors::PriceVersionError;
+
+use crate::CalcError;
+
 /// 价格版本存储失败。
 ///
 /// 业务拒绝走 `PriceVersionError::Rejected`。本类型只描述绑定前的输入问题和存储失败。`Empty` 是空字符串。`Nul` 是字符串里的 `NUL`。`MixedCurrency` 是同一条 `TokenPrices` 的三项币种不同。
@@ -27,4 +31,17 @@ pub enum StoreError {
     Database(#[source] Box<sqlx::Error>),
     #[error("迁移失败")]
     Migrate(#[source] Box<sqlx::migrate::MigrateError>),
+}
+
+/// 生成候选售价失败。
+///
+/// `Calc` 是售价计算失败。`Store` 是读取官网价、渠道折扣或写入候选售价时存储层拒绝或失败。
+#[allow(missing_docs, reason = "变体说明写在枚举文档里")]
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum ProposeError {
+    #[error("售价计算失败：{0}")]
+    Calc(#[from] CalcError),
+    #[error("价格版本存储失败：{0:?}")]
+    Store(PriceVersionError<StoreError>),
 }
