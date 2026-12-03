@@ -135,7 +135,8 @@ impl Clock for FixedClock {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("内存存储错误：{0}")]
 struct MemErr(&'static str);
-struct MemSink(Mutex<(BTreeMap<Key, Val>, Vec<(Key, Val, Ms)>)>);
+type SinkState = (BTreeMap<Key, Val>, Vec<(Key, Val, Ms)>);
+struct MemSink(Mutex<SinkState>);
 impl VersionSink<Key, Val> for MemSink {
     type Error = MemErr;
     fn current(&self, k: &Key, _: Ms) -> impl Future<Output = Sr<Option<Val>>> + Send {
@@ -259,9 +260,10 @@ fn run_once_skips_unchanged_writes_only_changed_and_reports_failures() -> TestRe
             "| gpt-4o-mini | $0.15 | $0.60 | $0.075 |",
             "| gpt-4o-mini | $0.15 | $0.70 | $0.075 |",
         );
+        let edited = edited.trim_end();
         let q = Mutex::new(VecDeque::from([
             Ok(FIXTURE.to_owned()),
-            Ok(format!("{edited}| gpt-4o-next | $1.00 | $4.00 | $0.25 |\n")),
+            Ok(format!("{edited}\n| gpt-4o-next | $1.00 | $4.00 | $0.25 |\n")),
             Ok(format!("{HEAD}| gpt-4o | $0.00 | $10.00 | $1.25 |\n")),
             Err("http 503".to_owned()),
         ]));
@@ -327,7 +329,7 @@ fn official_price_sink_bridges_price_versions_and_rejects_lossy_categories() -> 
         assert_eq!(last.platform.0, "openai");
         assert_eq!(last.model.0, "gpt-4o");
         assert_eq!(last.prices.output, usd(12_000));
-        assert!(fs.take().is_empty());
+        assert_eq!(fs.take(), []);
         *lock(&clk.0) = 40_000;
         assert_eq!(run_once(&src, &sink, &fs, &clk).await, RunOutcome::Failed);
         let lossy = fs.take();
