@@ -8,7 +8,7 @@ use billing::model::{
 use billing::ports::PriceVersions;
 use kernel::model::{ChannelId, Currency, ModelId, Money, PlatformId, UnixMillis};
 
-use crate::{PostgresPriceVersions, StoreError, MIGRATIONS_TABLE};
+use crate::{CalcError, PostgresPriceVersions, ProposeError, StoreError, MIGRATIONS_TABLE};
 
 fn block(future: impl Future<Output = ()>) {
     tokio::runtime::Builder::new_multi_thread()
@@ -417,7 +417,7 @@ fn official_versions_follow_time_and_reject_mutation() {
                 .concat(),
             )
             .await,
-            "1,official|2,discount|3,selling"
+            "1,official|2,discount|3,selling|4,selling_candidates"
         );
         assert_eq!(
             columns(store.pool(), "official_price_versions").await,
@@ -445,6 +445,7 @@ fn official_versions_follow_time_and_reject_mutation() {
             "official_price_versions",
             "discount_versions",
             "selling_price_versions",
+            "selling_candidate_versions",
         ] {
             assert_eq!(data_types(store.pool(), table).await, "bigint,text");
         }
@@ -1532,6 +1533,190 @@ fn discount_ratio_allows_zero_numerator_and_rejects_corrupt_zero_denominator() -
                 .await,
             "corrupt",
         );
+        Ok(())
+    })
+}
+
+async fn propose_at(
+    store: &PostgresPriceVersions,
+    ch: &str,
+    at: u64,
+    id: &str,
+) -> Result<SellingPriceVersion, ProposeError> {
+    let (c, p, m) = (
+        ChannelId(ch.into()),
+        PlatformId("openai".into()),
+        ModelId("gpt-4o-mini".into()),
+    );
+    let cid = SellingPriceVersionId(id.into());
+    store.propose_selling(&c, &p, &m, UnixMillis(at), cid).await
+}
+
+fn want_cand(id: &str, at: u64, p: TokenPrices, off: &str, disc: &str) -> SellingPriceVersion {
+    let mut row = selling(id, at, p);
+    row.official = OfficialPriceVersionId(off.into());
+    row.discount = DiscountVersionId(disc.into());
+    row
+}
+
+#[test]
+fn candidate_storage_is_isolated_from_selling_and_rejects_mutation() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        assert_eq!(
+            columns(store.pool(), "selling_candidate_versions").await,
+            columns(store.pool(), "selling_price_versions").await
+        );
+        let early = selling("c-100", 100, prices(Currency::Usd, 945, 189, 3_780));
+        let (ch, m) = (early.channel.clone(), early.model.clone());
+        pv_ok(store.insert_candidate(early.clone()).await)?;
+        assert_err_code(store.candidate_at(&ch, &m, UnixMillis(99)).await, "none");
+        assert_eq!(
+            pv_ok(store.candidate_at(&ch, &m, UnixMillis(150)).await)?,
+            early
+        );
+        assert_err_code(store.selling_at(&ch, &m, UnixMillis(100)).await, "none");
+        let trait_res = PriceVersions::selling_at(&store, &ch, &m, UnixMillis(100)).await;
+        assert_err_code(trait_res, "none");
+        let mut dup_at = early.clone();
+        dup_at.id = SellingPriceVersionId("c-other".into());
+        assert_err_code(store.insert_candidate(dup_at).await, "duplicate");
+        let mut dup_id = early.clone();
+        dup_id.effective_at = UnixMillis(180);
+        assert_err_code(store.insert_candidate(dup_id).await, "id");
+        let empty_ch = ChannelId(String::new());
+        assert_err_code(
+            store.candidate_at(&empty_ch, &m, UnixMillis(100)).await,
+            "empty",
+        );
+        assert_err_code(
+            store.candidate_at(&ch, &m, UnixMillis(u64::MAX)).await,
+            "none",
+        );
+        let back = selling("c-50", 50, prices(Currency::Cny, 10, 20, 30));
+        let later = selling("c-200", 200, prices(Currency::Usd, 40, 50, 60));
+        pv_ok(store.insert_candidate(back.clone()).await)?;
+        pv_ok(store.insert_candidate(later.clone()).await)?;
+        assert_eq!(
+            pv_ok(store.candidate_at(&ch, &m, UnixMillis(50)).await)?,
+            back
+        );
+        assert_eq!(
+            pv_ok(store.candidate_at(&ch, &m, UnixMillis(10_000)).await)?,
+            later
+        );
+        reject_table(store.pool(), "selling_candidate_versions", "c-100").await;
+        assert_eq!(
+            pv_ok(store.candidate_at(&ch, &m, UnixMillis(100)).await)?,
+            early
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn propose_selling_prefers_model_discount_falls_back_to_channel_and_isolates_selling() -> TestResult
+{
+    run_pg(async {
+        let store = fresh_store().await?;
+        let off = official(
+            "o-100",
+            100,
+            prices(Currency::Usd, 1_000_000_000, 100, 4_000_000_000),
+        );
+        let (ch, m) = (ChannelId("qiniu".into()), off.model.clone());
+        pv_ok(store.insert_official(off).await)?;
+        let none = propose_at(&store, "qiniu", 150, "cand-none").await;
+        assert!(matches!(
+            none,
+            Err(ProposeError::Store(PriceVersionError::Rejected(
+                PriceVersionRejection::NoEffectiveVersion
+            )))
+        ));
+        assert_eq!(count(store.pool(), "selling_candidate_versions").await, 0);
+        let d_ch = discount("d-ch-100", DiscountScope::Channel, 100, 9);
+        let d_mod = discount("d-mod-300", DiscountScope::Model(m.clone()), 300, 8);
+        pv_ok(store.insert_discount(d_ch).await)?;
+        pv_ok(store.insert_discount(d_mod).await)?;
+        let got_ch = propose_at(&store, "qiniu", 150, "cand-150").await?;
+        let p_ch = prices(Currency::Usd, 945_000_000, 95, 3_780_000_000);
+        let want_ch = want_cand("cand-150", 150, p_ch, "o-100", "d-ch-100");
+        assert_eq!(got_ch, want_ch);
+        assert_eq!(
+            pv_ok(store.candidate_at(&ch, &m, UnixMillis(150)).await)?,
+            want_ch
+        );
+        assert_err_code(store.selling_at(&ch, &m, UnixMillis(150)).await, "none");
+        let d_ch_new = discount("d-ch-350", DiscountScope::Channel, 350, 7);
+        pv_ok(store.insert_discount(d_ch_new).await)?;
+        let got_mod = propose_at(&store, "qiniu", 400, "cand-400").await?;
+        let p_mod = prices(Currency::Usd, 840_000_000, 84, 3_360_000_000);
+        let want_mod = want_cand("cand-400", 400, p_mod, "o-100", "d-mod-300");
+        assert_eq!(got_mod, want_mod);
+        assert_eq!(
+            pv_ok(store.candidate_at(&ch, &m, UnixMillis(400)).await)?,
+            want_mod
+        );
+        assert_err_code(store.selling_at(&ch, &m, UnixMillis(400)).await, "none");
+        let dup = propose_at(&store, "qiniu", 400, "cand-dup").await;
+        assert!(matches!(
+            dup,
+            Err(ProposeError::Store(PriceVersionError::Rejected(
+                PriceVersionRejection::DuplicateEffectiveAt
+            )))
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn propose_selling_rejects_errors_without_writing() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let mod_scope = DiscountScope::Model(ModelId("gpt-4o-mini".into()));
+        let d_ch = discount("d-ch-100", DiscountScope::Channel, 100, 9);
+        pv_ok(store.insert_discount(d_ch).await)?;
+        let no_off = propose_at(&store, "qiniu", 100, "c-no-off").await;
+        assert!(matches!(
+            no_off,
+            Err(ProposeError::Store(PriceVersionError::Rejected(
+                PriceVersionRejection::NoEffectiveVersion
+            )))
+        ));
+        let o_zero = official("o-zero", 100, prices(Currency::Usd, 1_000, 0, 2_000));
+        pv_ok(store.insert_official(o_zero).await)?;
+        let r_zero = propose_at(&store, "qiniu", 100, "c-zero-price").await;
+        assert!(matches!(
+            r_zero,
+            Err(ProposeError::Calc(CalcError::ZeroSellingPrice))
+        ));
+        let o_ok = official("o-ok", 200, prices(Currency::Usd, 1_000, 1_000, 1_000));
+        let d_zero = discount("d-zero", mod_scope.clone(), 200, 0);
+        pv_ok(store.insert_official(o_ok).await)?;
+        pv_ok(store.insert_discount(d_zero).await)?;
+        let r_num = propose_at(&store, "qiniu", 200, "c-zero-num").await;
+        assert!(matches!(
+            r_num,
+            Err(ProposeError::Calc(CalcError::ZeroNumerator))
+        ));
+        let max_i64 = i64::MAX.cast_unsigned();
+        let o_max = official("o-max", 300, prices(Currency::Usd, max_i64, 1_000, 1_000));
+        let d_full = discount("d-full", mod_scope, 300, 10);
+        pv_ok(store.insert_official(o_max).await)?;
+        pv_ok(store.insert_discount(d_full).await)?;
+        let r_ovf = propose_at(&store, "qiniu", 300, "c-overflow").await;
+        assert!(matches!(
+            r_ovf,
+            Err(ProposeError::Calc(CalcError::Overflow))
+        ));
+        let r_empty = propose_at(&store, "", 200, "c-empty-ch").await;
+        assert!(matches!(
+            r_empty,
+            Err(ProposeError::Store(PriceVersionError::Storage(
+                StoreError::Empty
+            )))
+        ));
+        assert_eq!(count(store.pool(), "selling_candidate_versions").await, 0);
         Ok(())
     })
 }

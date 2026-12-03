@@ -1,5 +1,6 @@
 //! 价格版本的 Postgres 存储。官网价、渠道折扣和售价只插入，按时刻查询当时生效的版本。
 
+pub mod calc;
 mod error;
 mod store;
 
@@ -8,7 +9,8 @@ mod testdb;
 #[cfg(test)]
 mod tests;
 
-pub use error::StoreError;
+pub use calc::{selling_prices, CalcError};
+pub use error::{ProposeError, StoreError};
 pub use store::PostgresPriceVersions;
 
 /// 迁移记录表名，不带 schema。
