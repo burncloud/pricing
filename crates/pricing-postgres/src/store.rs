@@ -13,6 +13,11 @@ use sqlx::{Row, SqlSafeStr};
 use crate::calc::selling_prices;
 use crate::{ProposeError, StoreError, MIGRATIONS_TABLE};
 
+/// 渠道在该时刻没有任何折扣版本（模型范围与渠道范围都没有）时，候选售价 `discount` 字段写入的标识，表示进价按官网价（折扣 `1/1`）计算。
+///
+/// 它不对应 `discount_versions` 里的任何一行；读取候选所用折扣的一方遇到此标识应按 `1/1` 处理。
+pub const NO_DISCOUNT_VERSION_ID: &str = "pricing:no-discount";
+
 pub(crate) const OFFICIAL_ID: &str = "official_price_versions_pkey";
 pub(crate) const OFFICIAL_AT: &str = "official_price_versions_effective_key";
 pub(crate) const DISCOUNT_ID: &str = "discount_versions_pkey";
@@ -21,6 +26,8 @@ pub(crate) const SELLING_ID: &str = "selling_price_versions_pkey";
 pub(crate) const SELLING_AT: &str = "selling_price_versions_effective_key";
 pub(crate) const CANDIDATE_ID: &str = "selling_candidate_versions_pkey";
 pub(crate) const CANDIDATE_AT: &str = "selling_candidate_versions_effective_key";
+pub(crate) const COEFFICIENT_ID: &str = "channel_sale_coefficient_versions_pkey";
+pub(crate) const COEFFICIENT_AT: &str = "channel_sale_coefficient_versions_effective_key";
 
 const INSERT_OFFICIAL: &str = concat!(
     "INSERT INTO official_price_versions (id, platform, model, ",
@@ -72,6 +79,55 @@ const SELECT_CANDIDATE: &str = concat!(
     "WHERE channel = $1 AND model = $2 AND effective_at <= $3 ",
     "ORDER BY effective_at DESC LIMIT 1",
 );
+const INSERT_COEFFICIENT: &str = concat!(
+    "INSERT INTO channel_sale_coefficient_versions (id, channel, ",
+    "numerator, denominator, effective_at, origin) ",
+    "VALUES ($1, $2, $3, $4, $5, $6)",
+);
+const SELECT_COEFFICIENT: &str = concat!(
+    "SELECT id, channel, numerator, denominator, effective_at, origin ",
+    "FROM channel_sale_coefficient_versions ",
+    "WHERE channel = $1 AND effective_at <= $2 ",
+    "ORDER BY effective_at DESC LIMIT 1",
+);
+
+/// 渠道售价系数版本。
+///
+/// 售价 = 官网 token 单价 × 该渠道在对应时刻生效的售价系数；同一渠道按 `effective_at` 形成只插入的版本链。
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SaleCoefficientVersion {
+    /// 版本标识，全表唯一。
+    pub id: String,
+    /// 渠道。
+    pub channel: ChannelId,
+    /// 售价系数，整数比例 `numerator/denominator`。
+    pub coefficient: DiscountRatio,
+    /// 生效时刻。
+    pub effective_at: UnixMillis,
+    /// 版本来源（配置来源名称，不含密钥）。
+    pub origin: VersionOrigin,
+}
+
+impl SaleCoefficientVersion {
+    /// 构造一条渠道售价系数版本。
+    #[must_use]
+    pub const fn new(
+        id: String,
+        channel: ChannelId,
+        coefficient: DiscountRatio,
+        effective_at: UnixMillis,
+        origin: VersionOrigin,
+    ) -> Self {
+        Self {
+            id,
+            channel,
+            coefficient,
+            effective_at,
+            origin,
+        }
+    }
+}
 
 /// 官网价的 Postgres 存储。
 ///
@@ -110,6 +166,11 @@ impl PostgresPriceVersions {
                 4,
                 "selling_candidates",
                 include_str!("../migrations/0004_selling_candidates.sql"),
+            ),
+            migration(
+                5,
+                "channel_sale_coefficients",
+                include_str!("../migrations/0005_channel_sale_coefficients.sql"),
             ),
         ]);
         migrator.dangerous_set_table_name(MIGRATIONS_TABLE);
@@ -348,17 +409,88 @@ impl PostgresPriceVersions {
             .ok_or_else(missing)
     }
 
-    /// 按 `at` 时刻的官网价、渠道售价系数与渠道折扣计算并写入一条候选售价版本。
-    ///
-    /// 售价 = 官网 token 单价 × `coefficient`；进价 = 官网单价 × 渠道折扣；任一类售价低于进价时拒绝且不写入。
-    /// 渠道售价系数暂由调用方按渠道配置传入（例如七牛云 `1/1`），持久化配置留给后续。
-    /// 折扣回退顺序：先查 `DiscountScope::Model(model)`，无当时生效版本再查 `DiscountScope::Channel`；
-    /// 因 `SellingPriceVersion.discount` 与候选表 `discount` 列均为非空必填，两种范围均无生效折扣时仍返回 `NoEffectiveVersion` 且不写入。
-    /// 计算结果写入 `selling_candidate_versions`，`official` 与 `discount` 记录所用版本 ID，`effective_at` 取 `at`。
+    /// 插入一条渠道售价系数版本。只插入，不改旧行。
     ///
     /// # Errors
     ///
-    /// 查不到官网价或两种范围折扣、写入冲突或存储层失败返回 [`ProposeError::Store`]；计算被拒绝（分母为 0、售价系数分子为 0、币种不一致、售价低于进价、售价为 0 或溢出）返回 [`ProposeError::Calc`]。失败时均不写入候选表。
+    /// 同一渠道、同一 `effective_at` 已有版本返回 `PriceVersionError::Rejected`（`PriceVersionRejection::DuplicateEffectiveAt`）；版本 ID 重复返回 `StoreError::DuplicateId`；`id`、`channel`、`origin` 为空或含 `NUL` 返回 `StoreError::Empty` / `StoreError::Nul`；`denominator` 为 0 返回 `StoreError::ZeroDenominator`；整数或 `effective_at` 超出 `BIGINT` 返回 `StoreError::MinorOutOfRange` / `StoreError::ClockOutOfRange`；数据库失败返回 `StoreError::Database`。
+    pub async fn insert_sale_coefficient(
+        &self,
+        version: SaleCoefficientVersion,
+    ) -> Result<(), PriceVersionError<StoreError>> {
+        let (numerator, denominator, effective_at) = prepare_coefficient(&version)?;
+        sqlx::query(INSERT_COEFFICIENT)
+            .bind(version.id.as_str())
+            .bind(version.channel.0.as_str())
+            .bind(numerator)
+            .bind(denominator)
+            .bind(effective_at)
+            .bind(version.origin.0.as_str())
+            .execute(&self.pool)
+            .await
+            .map_err(|error| map_insert(error, COEFFICIENT_ID, COEFFICIENT_AT))?;
+        Ok(())
+    }
+
+    /// 查询 `channel` 在 `at` 时刻生效的渠道售价系数版本（`effective_at <= at` 中最晚的一条）。
+    ///
+    /// # Errors
+    ///
+    /// 先校验查询键，再校验时刻。渠道为空返回 `StoreError::Empty`；渠道含 `NUL`、没有当时生效版本或时刻大于 `i64::MAX` 返回 `PriceVersionRejection::NoEffectiveVersion`；读到空文本、非法比例或负时刻返回 `StoreError::Corrupt`；数据库失败返回 `StoreError::Database`。
+    pub async fn sale_coefficient_at(
+        &self,
+        channel: &ChannelId,
+        at: UnixMillis,
+    ) -> Result<SaleCoefficientVersion, PriceVersionError<StoreError>> {
+        query_keys(&[&channel.0])?;
+        let row = sqlx::query(SELECT_COEFFICIENT)
+            .bind(channel.0.as_str())
+            .bind(query_clock(at)?)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage)?;
+        row.as_ref()
+            .map(read_coefficient)
+            .transpose()
+            .map_err(PriceVersionError::Storage)?
+            .ok_or_else(missing)
+    }
+
+    async fn resolve_discount(
+        &self,
+        channel: &ChannelId,
+        model: &ModelId,
+        at: UnixMillis,
+    ) -> Result<(DiscountRatio, DiscountVersionId), PriceVersionError<StoreError>> {
+        let model_scope = DiscountScope::Model(model.clone());
+        match self.discount_at(channel, &model_scope, at).await {
+            Ok(version) => return Ok((version.ratio, version.id)),
+            Err(PriceVersionError::Rejected(PriceVersionRejection::NoEffectiveVersion)) => {}
+            Err(error) => return Err(error),
+        }
+        match self.discount_at(channel, &DiscountScope::Channel, at).await {
+            Ok(version) => return Ok((version.ratio, version.id)),
+            Err(PriceVersionError::Rejected(PriceVersionRejection::NoEffectiveVersion)) => {}
+            Err(error) => return Err(error),
+        }
+        let ratio = DiscountRatio {
+            numerator: 1,
+            denominator: 1,
+        };
+        let id = DiscountVersionId(NO_DISCOUNT_VERSION_ID.to_owned());
+        Ok((ratio, id))
+    }
+
+    /// 按 `at` 时刻的官网价、渠道售价系数与渠道折扣计算并写入一条候选售价版本。
+    ///
+    /// 售价 = 官网 token 单价 × 渠道售价系数；进价 = 官网单价 × 渠道折扣；任一类售价低于进价时拒绝且不写入。
+    /// 系数取值顺序：先调用 [`Self::sale_coefficient_at`] 查该渠道在 `at` 时刻生效的系数版本；若无当时生效版本，则回退使用 `coefficient` 参数作为默认系数（例如七牛云传 `1/1`）。
+    /// 折扣取值顺序：先查 `DiscountScope::Model(model)`，无当时生效版本再查 `DiscountScope::Channel`；两种范围均无生效折扣时按无折扣（`1/1`）计算进价，候选的 `discount` 字段写入 [`NO_DISCOUNT_VERSION_ID`]。
+    /// 计算结果只写入 `selling_candidate_versions`，不写入 `selling_price_versions`，结算路径 [`Self::selling_at`] 不读取候选表；`official` 记录所用官网价版本 ID，`effective_at` 取 `at`。
+    ///
+    /// # Errors
+    ///
+    /// 查不到官网价、读取系数或折扣遇非 `NoEffectiveVersion` 的存储错误、写入冲突或存储层失败返回 [`ProposeError::Store`]；计算被拒绝（分母为 0、售价系数分子为 0、币种不一致、售价低于进价、售价为 0 或溢出）返回 [`ProposeError::Calc`]。失败时均不写入候选表。
     pub async fn propose_selling(
         &self,
         channel: &ChannelId,
@@ -372,16 +504,17 @@ impl PostgresPriceVersions {
             .official_at(platform, model, at)
             .await
             .map_err(ProposeError::Store)?;
-        let model_scope = DiscountScope::Model(model.clone());
-        let discount = match self.discount_at(channel, &model_scope, at).await {
-            Ok(version) => version,
-            Err(PriceVersionError::Rejected(PriceVersionRejection::NoEffectiveVersion)) => self
-                .discount_at(channel, &DiscountScope::Channel, at)
-                .await
-                .map_err(ProposeError::Store)?,
+        let mut resolved = coefficient;
+        match self.sale_coefficient_at(channel, at).await {
+            Ok(version) => resolved = version.coefficient,
+            Err(PriceVersionError::Rejected(PriceVersionRejection::NoEffectiveVersion)) => {}
             Err(error) => return Err(ProposeError::Store(error)),
-        };
-        let prices = selling_prices(official.prices, coefficient, discount.ratio)?;
+        }
+        let (discount_ratio, discount_id) = self
+            .resolve_discount(channel, model, at)
+            .await
+            .map_err(ProposeError::Store)?;
+        let prices = selling_prices(official.prices, resolved, discount_ratio)?;
         let candidate = SellingPriceVersion {
             id: candidate_id,
             channel: channel.clone(),
@@ -389,7 +522,7 @@ impl PostgresPriceVersions {
             prices,
             effective_at: at,
             official: official.id,
-            discount: discount.id,
+            discount: discount_id,
         };
         self.insert_candidate(candidate.clone())
             .await
@@ -774,6 +907,27 @@ fn read_selling(row: &sqlx::postgres::PgRow) -> Result<SellingPriceVersion, Stor
         effective_at: read_clock(i64_cell(row, "effective_at")?)?,
         official: OfficialPriceVersionId(text_required(row, "official")?),
         discount: DiscountVersionId(text_required(row, "discount")?),
+    })
+}
+
+fn prepare_coefficient(
+    version: &SaleCoefficientVersion,
+) -> Result<(i64, i64, i64), PriceVersionError<StoreError>> {
+    texts(&[&version.id, &version.channel.0, &version.origin.0])
+        .map_err(PriceVersionError::Storage)?;
+    let (numerator, denominator) =
+        bind_ratio(version.coefficient).map_err(PriceVersionError::Storage)?;
+    let effective_at = clock(version.effective_at).map_err(PriceVersionError::Storage)?;
+    Ok((numerator, denominator, effective_at))
+}
+
+fn read_coefficient(row: &sqlx::postgres::PgRow) -> Result<SaleCoefficientVersion, StoreError> {
+    Ok(SaleCoefficientVersion {
+        id: text_required(row, "id")?,
+        channel: ChannelId(text_required(row, "channel")?),
+        coefficient: read_ratio(i64_cell(row, "numerator")?, i64_cell(row, "denominator")?)?,
+        effective_at: read_clock(i64_cell(row, "effective_at")?)?,
+        origin: VersionOrigin(text_required(row, "origin")?),
     })
 }
 
