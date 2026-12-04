@@ -26,8 +26,7 @@ use pricing_qiniu::{
 type TestResult = Result<(), Box<dyn Error>>;
 type SinkState = (Option<QiniuModelList>, Vec<(QiniuChannelKey, UnixMillis)>);
 
-const FIXTURE: &str =
-    r#"{"object":"list","data":[{"id":"meituan/longcat-flash-lite","object":"model","created":1770370439,"owned_by":"system","context_length":256000,"max_tokens":320000,"service_status":"available"},{"id":"qwen3-vl-30b-a3b-thinking","object":"model","created":1770629483,"owned_by":"system","context_length":128000,"max_tokens":320000,"service_status":"available"},{"id":"deepseek-v3","object":"model","created":1755051424,"owned_by":"system","context_length":128000,"max_tokens":16000,"service_status":"unavailable"},{"id":"qwen3-next-80b-a3b-thinking","object":"model","created":1757662142,"owned_by":"system","context_length":131072,"max_tokens":32768,"service_status":"available"},{"id":"MiniMax-M1","object":"model","created":1754380642,"owned_by":"system","context_length":1000000,"max_tokens":80000,"service_status":"available"},{"id":"qwen-max-2025-01-25","object":"model","created":1754380642,"owned_by":"system","context_length":128000,"max_tokens":4096,"service_status":"available"}]}"#;
+const FIXTURE: &str = r#"{"object":"list","data":[{"id":"meituan/longcat-flash-lite","object":"model","created":1770370439,"owned_by":"system","context_length":256000,"max_tokens":320000,"service_status":"available"},{"id":"qwen3-vl-30b-a3b-thinking","object":"model","created":1770629483,"owned_by":"system","context_length":128000,"max_tokens":320000,"service_status":"available"},{"id":"deepseek-v3","object":"model","created":1755051424,"owned_by":"system","context_length":128000,"max_tokens":16000,"service_status":"unavailable"},{"id":"qwen3-next-80b-a3b-thinking","object":"model","created":1757662142,"owned_by":"system","context_length":131072,"max_tokens":32768,"service_status":"available"},{"id":"MiniMax-M1","object":"model","created":1754380642,"owned_by":"system","context_length":1000000,"max_tokens":80000,"service_status":"available"},{"id":"qwen-max-2025-01-25","object":"model","created":1754380642,"owned_by":"system","context_length":128000,"max_tokens":4096,"service_status":"available"}]}"#;
 const OFFERED: [&str; 5] = [
     "MiniMax-M1",
     "meituan/longcat-flash-lite",
@@ -263,7 +262,7 @@ fn source_integrates_with_run_once() -> TestResult {
             lock(&sink.0).1,
             vec![(QINIU_CHANNEL_KEY, UnixMillis(1_000))]
         );
-        assert!(fs.take().is_empty());
+        assert_eq!(fs.take(), Vec::new());
         *lock(&clk.0) = 2_000;
         let out = run_once(&src, &sink, &fs, &clk).await;
         assert_eq!(out, RunOutcome::Unchanged { checked: 1 });
