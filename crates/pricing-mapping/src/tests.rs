@@ -57,7 +57,7 @@ fn channel_model_name_validation_and_preservation() {
     use ChannelModelNameError::{ContainsNul, Empty};
 
     assert_eq!(ChannelModelName::new(""), Err(Empty));
-    for raw in ["\0", "gpt-4o\0", "\0gpt-4o", "gpt\04o"] {
+    for raw in ["\0", "gpt-4o\0", "\0gpt-4o", "gpt\u{0}4o"] {
         assert_eq!(ChannelModelName::new(raw), Err(ContainsNul), "{raw:?}");
     }
     for raw in ["gpt-4o", "GPT-4o", " gpt-4o", "gpt-4o ", " gpt-4o ", " "] {
@@ -94,7 +94,10 @@ fn official_models_dedup_sort_and_rules_construction() {
 #[test]
 fn table_exact_mapping_success_and_no_guessing() {
     let (g4o, o3) = (off("openai", "gpt-4o"), off("openai", "o3-mini"));
-    let (ds, cl) = (off("deepseek", "deepseek-r1-2025"), off("anthropic", "claude"));
+    let (ds, cl) = (
+        off("deepseek", "deepseek-r1-2025"),
+        off("anthropic", "claude"),
+    );
     let officials = OfficialModels::new([g4o, o3, ds, cl]);
     let rules = build_rules([
         rule("qiniu", "openai/gpt-4o", "openai", "gpt-4o"),
@@ -109,7 +112,11 @@ fn table_exact_mapping_success_and_no_guessing() {
         ("qiniu", "o3-mini", ok("openai", "o3-mini", ex)),
         ("qiniu", "unknown", miss("qiniu", "unknown")),
         ("qiniu", "gpt-4", miss("qiniu", "gpt-4")),
-        ("qiniu", "gpt-4o-2024-08-06", miss("qiniu", "gpt-4o-2024-08-06")),
+        (
+            "qiniu",
+            "gpt-4o-2024-08-06",
+            miss("qiniu", "gpt-4o-2024-08-06"),
+        ),
         ("qiniu", "deepseek-r1", miss("qiniu", "deepseek-r1")),
         ("qiniu", "GPT-4o", miss("qiniu", "GPT-4o")),
         ("qiniu", " gpt-4o", miss("qiniu", " gpt-4o")),
@@ -133,18 +140,42 @@ fn table_ambiguous_unknown_and_empty_officials() {
     ]);
     let table = MappingTable::new(officials, rules);
     let cases = [
-        ("qiniu", "ghost", unknown("qiniu", "ghost", "openai", "none")),
-        ("other", "gpt-4o", unknown("other", "gpt-4o", "openai", "none")),
-        ("qiniu", "gpt-4o", ambig("qiniu", "gpt-4o", vec![claude.clone(), gpt4o])),
-        ("other", "shared", ambig("other", "shared", vec![az.clone(), oa.clone()])),
-        ("qiniu", "shared", ambig("qiniu", "shared", vec![claude, az, oa])),
+        (
+            "qiniu",
+            "ghost",
+            unknown("qiniu", "ghost", "openai", "none"),
+        ),
+        (
+            "other",
+            "gpt-4o",
+            unknown("other", "gpt-4o", "openai", "none"),
+        ),
+        (
+            "qiniu",
+            "gpt-4o",
+            ambig("qiniu", "gpt-4o", vec![claude.clone(), gpt4o]),
+        ),
+        (
+            "other",
+            "shared",
+            ambig("other", "shared", vec![az.clone(), oa.clone()]),
+        ),
+        (
+            "qiniu",
+            "shared",
+            ambig("qiniu", "shared", vec![claude, az, oa]),
+        ),
     ];
     run_cases(&table, &cases);
     let empty_rules = build_rules([rule("qiniu", "openai/gpt-4o", "openai", "gpt-4o")]);
     let empty = MappingTable::new(OfficialModels::new([]), empty_rules);
     let empty_cases = [
         ("qiniu", "gpt-4o", miss("qiniu", "gpt-4o")),
-        ("qiniu", "openai/gpt-4o", unknown("qiniu", "openai/gpt-4o", "openai", "gpt-4o")),
+        (
+            "qiniu",
+            "openai/gpt-4o",
+            unknown("qiniu", "openai/gpt-4o", "openai", "gpt-4o"),
+        ),
     ];
     run_cases(&empty, &empty_cases);
 }

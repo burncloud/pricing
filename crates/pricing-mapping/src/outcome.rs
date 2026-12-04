@@ -24,12 +24,8 @@ pub enum MapRule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnmappedReason {
     NoExactMatch,
-    Ambiguous {
-        candidates: Vec<OfficialModel>,
-    },
-    OfficialModelUnknown {
-        official: OfficialModel,
-    },
+    Ambiguous { candidates: Vec<OfficialModel> },
+    OfficialModelUnknown { official: OfficialModel },
 }
 
 /// 单个渠道模型名的精确映射结果。
