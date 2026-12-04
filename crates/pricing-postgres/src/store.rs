@@ -15,8 +15,30 @@ use crate::{ProposeError, StoreError, MIGRATIONS_TABLE};
 
 /// 渠道在该时刻没有任何折扣版本（模型范围与渠道范围都没有）时，候选售价 `discount` 字段写入的标识，表示进价按官网价（折扣 `1/1`）计算。
 ///
-/// 它不对应 `discount_versions` 里的任何一行；读取候选所用折扣的一方遇到此标识应按 `1/1` 处理。
+/// 它不对应 `discount_versions` 里的任何一行；`insert_discount` 与库级 CHECK `discount_versions_id_reserved_check` 拒绝把它用作真实折扣 ID；读取候选请用 [`decode_candidate_discount`]。
 pub const NO_DISCOUNT_VERSION_ID: &str = "pricing:no-discount";
+
+/// 候选售价 `discount` 字段的解读结果。
+///
+/// - `Version`：真实折扣版本，ID 对应 `discount_versions` 里的一行。
+/// - `NoDiscount`：该渠道当时没有任何折扣版本，进价按官网价（折扣 `1/1`）。
+#[allow(missing_docs, reason = "变体说明写在枚举文档里")]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CandidateDiscount {
+    Version(DiscountVersionId),
+    NoDiscount,
+}
+
+/// 把候选售价的折扣 ID 解读为真实折扣或无折扣。只认 [`NO_DISCOUNT_VERSION_ID`]（精确相等）；`insert_discount` 与库级约束拒绝该 ID，所以它不会与真实折扣撞名。不校验 ID 是否存在。
+#[must_use]
+pub fn decode_candidate_discount(id: &DiscountVersionId) -> CandidateDiscount {
+    if id.0 == NO_DISCOUNT_VERSION_ID {
+        CandidateDiscount::NoDiscount
+    } else {
+        CandidateDiscount::Version(id.clone())
+    }
+}
 
 pub(crate) const OFFICIAL_ID: &str = "official_price_versions_pkey";
 pub(crate) const OFFICIAL_AT: &str = "official_price_versions_effective_key";
@@ -172,6 +194,11 @@ impl PostgresPriceVersions {
                 "channel_sale_coefficients",
                 include_str!("../migrations/0005_channel_sale_coefficients.sql"),
             ),
+            migration(
+                6,
+                "discount_reserved_id",
+                include_str!("../migrations/0006_discount_reserved_id.sql"),
+            ),
         ]);
         migrator.dangerous_set_table_name(MIGRATIONS_TABLE);
         migrator
@@ -247,7 +274,7 @@ impl PostgresPriceVersions {
     ///
     /// # Errors
     ///
-    /// 同一渠道、同一 `DiscountScope`、同一 `effective_at` 返回 `PriceVersionError::Rejected`（`PriceVersionRejection::DuplicateEffectiveAt`）。版本 ID 重复、空字符串、`NUL`、分母为 0、整数或 `effective_at` 超出 `BIGINT`、数据库失败都返回 `PriceVersionError::Storage`，分别是 `StoreError::DuplicateId`、`Empty`、`Nul`、`ZeroDenominator`、`MinorOutOfRange`、`ClockOutOfRange`、`Database`。
+    /// 同一渠道、同一 `DiscountScope`、同一 `effective_at` 返回 `PriceVersionError::Rejected`（`PriceVersionRejection::DuplicateEffectiveAt`）。版本 ID 重复、使用保留标识 [`NO_DISCOUNT_VERSION_ID`]、空字符串、`NUL`、分母为 0、整数或 `effective_at` 超出 `BIGINT`、数据库失败都返回 `PriceVersionError::Storage`，分别是 `StoreError::DuplicateId`、`StoreError::ReservedId`、`Empty`、`Nul`、`ZeroDenominator`、`MinorOutOfRange`、`ClockOutOfRange`、`Database`。
     pub async fn insert_discount(
         &self,
         version: DiscountVersion,
@@ -836,6 +863,9 @@ fn prepare_discount(
 ) -> Result<BoundDiscount<'_>, PriceVersionError<StoreError>> {
     texts(&[&version.id.0, &version.channel.0, &version.origin.0])
         .map_err(PriceVersionError::Storage)?;
+    if version.id.0 == NO_DISCOUNT_VERSION_ID {
+        return Err(PriceVersionError::Storage(StoreError::ReservedId));
+    }
     let (kind, model) = scope_parts(&version.scope);
     if let DiscountScope::Model(name) = &version.scope {
         texts(&[&name.0]).map_err(PriceVersionError::Storage)?;
