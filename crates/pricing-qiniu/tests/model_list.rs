@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::error::Error;
 use std::future::{ready, Future};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use kernel::model::{ChannelId, ModelId, PlatformId, UnixMillis};
@@ -18,15 +18,17 @@ use pricing_mapping::{
     MappingTable, OfficialModel, OfficialModels, UnmappedReason,
 };
 use pricing_qiniu::{
-    diff_model_lists, map_offered_models, parse_qiniu_model_list, ModelListDiff, ParseError,
-    QiniuChannelKey, QiniuModelEntry, QiniuModelList, QiniuModelListSource, QiniuServiceStatus,
-    QINIU_CHANNEL_ID, QINIU_CHANNEL_KEY, QINIU_MODEL_LIST_SOURCE_ID,
+    classify_output_limits, diff_model_lists, map_offered_models, parse_qiniu_model_list,
+    MaxOutputTokens, MissingMaxOutput, ModelListDiff, OutputLimitBatch, OutputLimitEntry,
+    ParseError, QiniuChannelKey, QiniuModelEntry, QiniuModelList, QiniuModelListSource,
+    QiniuServiceStatus, QINIU_CHANNEL_ID, QINIU_CHANNEL_KEY, QINIU_MODEL_LIST_SOURCE_ID,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
 type SinkState = (Option<QiniuModelList>, Vec<(QiniuChannelKey, UnixMillis)>);
 
-const FIXTURE: &str = r#"{"object":"list","data":[{"id":"meituan/longcat-flash-lite","object":"model","created":1770370439,"owned_by":"system","context_length":256000,"max_tokens":320000,"service_status":"available"},{"id":"qwen3-vl-30b-a3b-thinking","object":"model","created":1770629483,"owned_by":"system","context_length":128000,"max_tokens":320000,"service_status":"available"},{"id":"deepseek-v3","object":"model","created":1755051424,"owned_by":"system","context_length":128000,"max_tokens":16000,"service_status":"unavailable"},{"id":"qwen3-next-80b-a3b-thinking","object":"model","created":1757662142,"owned_by":"system","context_length":131072,"max_tokens":32768,"service_status":"available"},{"id":"MiniMax-M1","object":"model","created":1754380642,"owned_by":"system","context_length":1000000,"max_tokens":80000,"service_status":"available"},{"id":"qwen-max-2025-01-25","object":"model","created":1754380642,"owned_by":"system","context_length":128000,"max_tokens":4096,"service_status":"available"}]}"#;
+const FIXTURE: &str = r#"{"object":"list","data":[{"id":"meituan/longcat-flash-lite","object":"model","created":1770370439,"owned_by":"system","context_length":256000,"max_tokens":320000,"service_status":"available"},{"id":"qwen3-vl-30b-a3b-thinking","object":"model","created":1770629483,"owned_by":"system","context_length":128000,"max_tokens":32000,"service_status":"available"},{"id":"deepseek-v3","object":"model","created":1755051424,"owned_by":"system","context_length":128000,"max_tokens":16000,"service_status":"unavailable"},{"id":"qwen3-next-80b-a3b-thinking","object":"model","created":1757662142,"owned_by":"system","context_length":131072,"max_tokens":32768,"service_status":"available"},{"id":"MiniMax-M1","object":"model","created":1754380642,"owned_by":"system","context_length":1000000,"max_tokens":80000,"service_status":"available"},{"id":"qwen-max-2025-01-25","object":"model","created":1754380642,"owned_by":"system","context_length":128000,"max_tokens":4096,"service_status":"available"}]}"#;
+const FIXTURE_WITH_ZERO: &str = r#"{"object":"list","data":[{"id":"meituan/longcat-flash-lite","object":"model","created":1770370439,"owned_by":"system","context_length":256000,"max_tokens":320000,"service_status":"available"},{"id":"qwen3-vl-30b-a3b-thinking","object":"model","created":1770629483,"owned_by":"system","context_length":128000,"max_tokens":32000,"service_status":"available"},{"id":"qwen-turbo","object":"model","created":1754380642,"owned_by":"system","context_length":1000000,"max_tokens":0,"service_status":"available"},{"id":"deepseek-v3","object":"model","created":1755051424,"owned_by":"system","context_length":128000,"max_tokens":16000,"service_status":"unavailable"},{"id":"qwen3-next-80b-a3b-thinking","object":"model","created":1757662142,"owned_by":"system","context_length":131072,"max_tokens":32768,"service_status":"available"},{"id":"MiniMax-M1","object":"model","created":1754380642,"owned_by":"system","context_length":1000000,"max_tokens":80000,"service_status":"available"},{"id":"qwen-max-2025-01-25","object":"model","created":1754380642,"owned_by":"system","context_length":128000,"max_tokens":4096,"service_status":"available"}]}"#;
 const OFFERED: [&str; 5] = [
     "MiniMax-M1",
     "meituan/longcat-flash-lite",
@@ -34,13 +36,13 @@ const OFFERED: [&str; 5] = [
     "qwen3-next-80b-a3b-thinking",
     "qwen3-vl-30b-a3b-thinking",
 ];
-const SORTED_ROWS: [(&str, &str); 6] = [
-    ("MiniMax-M1", "available"),
-    ("deepseek-v3", "unavailable"),
-    ("meituan/longcat-flash-lite", "available"),
-    ("qwen-max-2025-01-25", "available"),
-    ("qwen3-next-80b-a3b-thinking", "available"),
-    ("qwen3-vl-30b-a3b-thinking", "available"),
+const SORTED_ROWS: [(&str, &str, u64); 6] = [
+    ("MiniMax-M1", "available", 80_000),
+    ("deepseek-v3", "unavailable", 16_000),
+    ("meituan/longcat-flash-lite", "available", 320_000),
+    ("qwen-max-2025-01-25", "available", 4096),
+    ("qwen3-next-80b-a3b-thinking", "available", 32_768),
+    ("qwen3-vl-30b-a3b-thinking", "available", 32_000),
 ];
 
 fn cm(raw: &str) -> Result<Name, Box<dyn Error>> {
@@ -49,10 +51,29 @@ fn cm(raw: &str) -> Result<Name, Box<dyn Error>> {
 fn cms(names: &[&str]) -> Result<Vec<Name>, Box<dyn Error>> {
     names.iter().copied().map(cm).collect()
 }
-fn item(id: &str, status: &str) -> String {
+fn nz(value: u64) -> Result<NonZeroU64, Box<dyn Error>> {
+    NonZeroU64::new(value).ok_or_else(|| "nz".into())
+}
+fn known(value: u64) -> Result<MaxOutputTokens, Box<dyn Error>> {
+    Ok(MaxOutputTokens::Known(nz(value)?))
+}
+fn official(platform: &str, model: &str) -> OfficialModel {
+    OfficialModel::new(PlatformId(platform.into()), ModelId(model.into()))
+}
+fn unmapped_no_match(channel: &ChannelId, name: &str) -> Result<MappingOutcome, Box<dyn Error>> {
+    Ok(MappingOutcome::Unmapped {
+        channel: channel.clone(),
+        channel_model: cm(name)?,
+        reason: UnmappedReason::NoExactMatch,
+    })
+}
+fn item_with_max(id: &str, status: &str, max_tokens: u64) -> String {
     format!(
-        r#"{{"id":"{id}","object":"model","created":1,"owned_by":"system","context_length":128000,"max_tokens":4096,"service_status":"{status}"}}"#
+        r#"{{"id":"{id}","object":"model","created":1,"owned_by":"system","context_length":128000,"max_tokens":{max_tokens},"service_status":"{status}"}}"#
     )
+}
+fn item(id: &str, status: &str) -> String {
+    item_with_max(id, status, 4096)
 }
 fn list_json(items: &[String]) -> String {
     format!(r#"{{"object":"list","data":[{}]}}"#, items.join(","))
@@ -105,20 +126,25 @@ fn fixture_order_independence_and_empty_list() -> TestResult {
     assert_eq!((list.len(), list.is_empty()), (6, false));
     let expected: Vec<QiniuModelEntry> = SORTED_ROWS
         .iter()
-        .map(|(id, st)| {
+        .map(|(id, st, max_tokens)| {
             let status = if *st == "available" {
                 Available
             } else {
                 Unavailable
             };
-            cm(id).map(|name| QiniuModelEntry::new(name, status))
+            let entry = QiniuModelEntry::new(cm(id)?, status);
+            Ok(entry.with_max_output_tokens(known(*max_tokens)?))
         })
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<_, Box<dyn Error>>>()?;
     assert_eq!(list.entries(), expected.as_slice());
     assert_eq!(list.offered_ids(), cms(&OFFERED)?);
     let mut rev = SORTED_ROWS;
     rev.reverse();
-    assert_eq!(make(&rev)?, list);
+    let rev_items: Vec<String> = rev
+        .iter()
+        .map(|(id, st, max_tokens)| item_with_max(id, st, *max_tokens))
+        .collect();
+    assert_eq!(parse_qiniu_model_list(&list_json(&rev_items))?, list);
     let empty = parse_qiniu_model_list(r#"{"object":"list","data":[]}"#)?;
     assert_eq!((empty.len(), empty.is_empty()), (0, true));
     assert!(empty.entries().is_empty() && empty.offered_ids().is_empty());
@@ -177,6 +203,10 @@ fn parse_rejects_unknown_fields_and_invalid_inputs() {
     chk(&rep(":1,", ":-1,"), num("created"));
     let b = rep(r#""context_length":128000,"#, "");
     chk(&b, num("context_length"));
+    let b = rep(r#""max_tokens":4096,"#, "");
+    chk(&b, num("max_tokens"));
+    chk(&rep("4096", r#""4096""#), num("max_tokens"));
+    chk(&rep("4096", "-1"), num("max_tokens"));
     chk(&rep("4096", "1.5"), num("max_tokens"));
     chk(&list_json(&[ok.clone(), ok]), DuplicateId { id: s("m") });
 }
@@ -323,6 +353,116 @@ fn map_offered_models_maps_only_available_models() -> TestResult {
             miss("meituan/longcat-flash-lite")?,
             miss("qwen3-next-80b-a3b-thinking")?,
         ]
+    );
+    Ok(())
+}
+
+#[test]
+fn parse_retains_max_output_tokens_including_zero() -> TestResult {
+    assert_eq!(known(4096)?.get(), 4096);
+    assert_eq!(MaxOutputTokens::Zero.get(), 0);
+    let default_entry = QiniuModelEntry::new(cm("m")?, QiniuServiceStatus::Available);
+    assert_eq!(default_entry.max_output_tokens, MaxOutputTokens::Zero);
+
+    let list = parse_qiniu_model_list(FIXTURE)?;
+    let actual: Vec<(&str, MaxOutputTokens)> = list
+        .entries()
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry.max_output_tokens))
+        .collect();
+    assert_eq!(
+        actual,
+        vec![
+            ("MiniMax-M1", known(80_000)?),
+            ("deepseek-v3", known(16_000)?),
+            ("meituan/longcat-flash-lite", known(320_000)?),
+            ("qwen-max-2025-01-25", known(4096)?),
+            ("qwen3-next-80b-a3b-thinking", known(32_768)?),
+            ("qwen3-vl-30b-a3b-thinking", known(32_000)?),
+        ]
+    );
+
+    let list_with_zero = parse_qiniu_model_list(FIXTURE_WITH_ZERO)?;
+    let actual_with_zero: Vec<(&str, MaxOutputTokens)> = list_with_zero
+        .entries()
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry.max_output_tokens))
+        .collect();
+    assert_eq!(
+        actual_with_zero,
+        vec![
+            ("MiniMax-M1", known(80_000)?),
+            ("deepseek-v3", known(16_000)?),
+            ("meituan/longcat-flash-lite", known(320_000)?),
+            ("qwen-max-2025-01-25", known(4096)?),
+            ("qwen-turbo", MaxOutputTokens::Zero),
+            ("qwen3-next-80b-a3b-thinking", known(32_768)?),
+            ("qwen3-vl-30b-a3b-thinking", known(32_000)?),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn classify_output_limits_splits_known_missing_and_unmapped() -> TestResult {
+    let list = parse_qiniu_model_list(FIXTURE_WITH_ZERO)?;
+    let ch = ChannelId(QINIU_CHANNEL_ID.to_owned());
+    let mm = official("minimax", "MiniMax-M1");
+    let qm = official("qwen", "qwen-max-2025-01-25");
+    let qt = official("qwen", "qwen-turbo");
+    let qv = official("qwen", "qwen3-vl-30b");
+    let ds = official("deepseek", "deepseek-v3");
+    let officials = OfficialModels::new([mm.clone(), qm.clone(), qt.clone(), qv.clone(), ds]);
+    let rule = MappingRule::new(ch.clone(), cm("qwen3-vl-30b-a3b-thinking")?, qv.clone());
+    let rules = MappingRules::new([rule])?;
+    let table = MappingTable::new(officials, rules);
+
+    let batch = classify_output_limits(&table, &list);
+    let e1 = OutputLimitEntry::new(cm("MiniMax-M1")?, mm, MapRule::Identical, nz(80_000)?);
+    let e2 = OutputLimitEntry::new(
+        cm("qwen-max-2025-01-25")?,
+        qm,
+        MapRule::Identical,
+        nz(4_096)?,
+    );
+    let e3 = OutputLimitEntry::new(
+        cm("qwen3-vl-30b-a3b-thinking")?,
+        qv,
+        MapRule::Explicit,
+        nz(32_000)?,
+    );
+    assert_eq!(batch.with_limit, vec![e1, e2, e3]);
+    let m1 = MissingMaxOutput::new(ch.clone(), cm("qwen-turbo")?, qt);
+    assert_eq!(batch.missing_max_output, vec![m1]);
+    assert_eq!(
+        batch.unmapped,
+        vec![
+            unmapped_no_match(&ch, "meituan/longcat-flash-lite")?,
+            unmapped_no_match(&ch, "qwen3-next-80b-a3b-thinking")?,
+        ]
+    );
+
+    let empty_table = MappingTable::new(OfficialModels::new([]), MappingRules::new([])?);
+    let all_unmapped = classify_output_limits(&empty_table, &list);
+    assert_eq!(all_unmapped.with_limit, Vec::new());
+    assert_eq!(all_unmapped.missing_max_output, Vec::new());
+    assert_eq!(
+        all_unmapped.unmapped,
+        vec![
+            unmapped_no_match(&ch, "MiniMax-M1")?,
+            unmapped_no_match(&ch, "meituan/longcat-flash-lite")?,
+            unmapped_no_match(&ch, "qwen-max-2025-01-25")?,
+            unmapped_no_match(&ch, "qwen-turbo")?,
+            unmapped_no_match(&ch, "qwen3-next-80b-a3b-thinking")?,
+            unmapped_no_match(&ch, "qwen3-vl-30b-a3b-thinking")?,
+        ]
+    );
+
+    let empty_list = parse_qiniu_model_list(r#"{"object":"list","data":[]}"#)?;
+    let empty_batch = classify_output_limits(&table, &empty_list);
+    assert_eq!(
+        empty_batch,
+        OutputLimitBatch::new(Vec::new(), Vec::new(), Vec::new())
     );
     Ok(())
 }

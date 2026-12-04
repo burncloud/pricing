@@ -1,5 +1,6 @@
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 use pricing_mapping::ChannelModelName;
 use serde::Deserialize;
@@ -15,6 +16,27 @@ pub enum QiniuServiceStatus {
     Available,
     Unavailable,
 }
+/// 七牛清单条目里接口给出的最大输出 token 数（`max_tokens`）。
+///
+/// - `Known`：大于 0 的值，可作为该模型的最大输出 token 数。
+/// - `Zero`：接口给出 0，视为拿不到最大输出 token 数。
+#[allow(missing_docs, reason = "变体说明写在枚举文档里")]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MaxOutputTokens {
+    Known(NonZeroU64),
+    Zero,
+}
+impl MaxOutputTokens {
+    /// 返回最大输出 token 数；`Zero` 返回 `0`。
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        match self {
+            Self::Known(value) => value.get(),
+            Self::Zero => 0,
+        }
+    }
+}
 /// 七牛云模型清单中的单条模型记录。
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,12 +45,24 @@ pub struct QiniuModelEntry {
     pub id: ChannelModelName,
     /// 接口返回的服务状态。
     pub service_status: QiniuServiceStatus,
+    /// 接口给出的最大输出 token 数。
+    pub max_output_tokens: MaxOutputTokens,
 }
 impl QiniuModelEntry {
-    /// 构造单条七牛云模型记录。
+    /// 构造单条七牛云模型记录，`max_output_tokens` 默认为 [`MaxOutputTokens::Zero`]。
     #[must_use]
     pub const fn new(id: ChannelModelName, service_status: QiniuServiceStatus) -> Self {
-        Self { id, service_status }
+        Self {
+            id,
+            service_status,
+            max_output_tokens: MaxOutputTokens::Zero,
+        }
+    }
+    /// 返回替换了 `max_output_tokens` 字段的模型记录。
+    #[must_use]
+    pub const fn with_max_output_tokens(mut self, max_output_tokens: MaxOutputTokens) -> Self {
+        self.max_output_tokens = max_output_tokens;
+        self
     }
 }
 /// 已解析且按 `id` 字典序排列、无重复的七牛云模型清单。
@@ -69,7 +103,7 @@ impl QiniuModelList {
 /// `InvalidJson` 为 JSON 非法或核心字段类型错误；`UnexpectedObject` 顶层 `object` 非 `"list"`；`MissingData` 缺 `data`；
 /// `UnexpectedElementObject` 元素 `object` 非 `"model"`；`UnexpectedOwnedBy` 元素 `owned_by` 非 `"system"`；
 /// `InvalidId` 模型 `id` 为空或含 `'\0'`；`UnknownServiceStatus` 服务状态未知；
-/// `InvalidNumber` 数值字段缺失、非整数或为负；`UnknownField` 出现未知字段；`DuplicateId` 出现重复 `id`。
+/// `InvalidNumber` 数值字段（`created`、`context_length`、`max_tokens`）缺失、非整数或为负（`max_tokens` 为 `0` 合法，解析为 [`MaxOutputTokens::Zero`]）；`UnknownField` 出现未知字段；`DuplicateId` 出现重复 `id`。
 #[allow(missing_docs, reason = "变体说明写在枚举文档里")]
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -156,12 +190,19 @@ pub fn parse_qiniu_model_list(body: &str) -> Result<QiniuModelList, ParseError> 
         for (field, val) in [
             ("created", item.created.as_ref()),
             ("context_length", item.context_length.as_ref()),
-            ("max_tokens", item.max_tokens.as_ref()),
         ] {
             if val.and_then(Value::as_u64).is_none() {
                 return Err(ParseError::InvalidNumber { index, field });
             }
         }
+        let Some(raw_max_tokens) = item.max_tokens.as_ref().and_then(Value::as_u64) else {
+            let field = "max_tokens";
+            return Err(ParseError::InvalidNumber { index, field });
+        };
+        let max_output_tokens = match NonZeroU64::new(raw_max_tokens) {
+            Some(value) => MaxOutputTokens::Known(value),
+            None => MaxOutputTokens::Zero,
+        };
         let status = match item.service_status.as_str() {
             "available" => QiniuServiceStatus::Available,
             "unavailable" => QiniuServiceStatus::Unavailable,
@@ -172,7 +213,7 @@ pub fn parse_qiniu_model_list(body: &str) -> Result<QiniuModelList, ParseError> 
         };
         match by_id.entry(id) {
             Entry::Vacant(slot) => {
-                slot.insert(status);
+                slot.insert((status, max_output_tokens));
             }
             Entry::Occupied(existing) => {
                 let id = existing.key().as_str().to_owned();
@@ -182,7 +223,10 @@ pub fn parse_qiniu_model_list(body: &str) -> Result<QiniuModelList, ParseError> 
     }
     let entries = by_id
         .into_iter()
-        .map(|(id, status)| QiniuModelEntry::new(id, status))
+        .map(|(id, (status, limit))| {
+            let entry = QiniuModelEntry::new(id, status);
+            entry.with_max_output_tokens(limit)
+        })
         .collect();
     Ok(QiniuModelList { entries })
 }
