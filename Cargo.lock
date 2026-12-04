@@ -744,6 +744,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pricing-qiniu"
+version = "0.1.0"
+dependencies = [
+ "kernel",
+ "pricing-fetch",
+ "pricing-mapping",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"

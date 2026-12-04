@@ -1,0 +1,191 @@
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
+
+use pricing_mapping::ChannelModelName;
+use serde::Deserialize;
+use serde_json::Value;
+
+/// 七牛云模型清单里单条模型的服务状态。
+///
+/// `Available` 为 `"available"`（本适配视作在售）；`Unavailable` 为 `"unavailable"`（列在清单中但不视作在售）。
+#[allow(missing_docs, reason = "变体说明写在枚举文档里")]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QiniuServiceStatus {
+    Available,
+    Unavailable,
+}
+/// 七牛云模型清单中的单条模型记录。
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QiniuModelEntry {
+    /// 渠道原始模型名，原样保留大小写与斜杠。
+    pub id: ChannelModelName,
+    /// 接口返回的服务状态。
+    pub service_status: QiniuServiceStatus,
+}
+impl QiniuModelEntry {
+    /// 构造单条七牛云模型记录。
+    #[must_use]
+    pub const fn new(id: ChannelModelName, service_status: QiniuServiceStatus) -> Self {
+        Self { id, service_status }
+    }
+}
+/// 已解析且按 `id` 字典序排列、无重复的七牛云模型清单。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QiniuModelList {
+    entries: Vec<QiniuModelEntry>,
+}
+impl QiniuModelList {
+    /// 返回按 `id` 排序后的全部模型记录。
+    #[must_use]
+    pub fn entries(&self) -> &[QiniuModelEntry] {
+        &self.entries
+    }
+    /// 返回当前在售（`service_status = "available"`）的渠道模型名，按 `id` 排序。
+    #[must_use]
+    pub fn offered_ids(&self) -> Vec<ChannelModelName> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry.service_status {
+                QiniuServiceStatus::Available => Some(entry.id.clone()),
+                QiniuServiceStatus::Unavailable => None,
+            })
+            .collect()
+    }
+    /// 返回清单中的模型总数（含 `unavailable`）。
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    /// 返回清单是否为空。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+/// 解析七牛云模型清单响应失败的原因。
+///
+/// `InvalidJson` 为 JSON 非法或核心字段类型错误；`UnexpectedObject` 顶层 `object` 非 `"list"`；`MissingData` 缺 `data`；
+/// `UnexpectedElementObject` 元素 `object` 非 `"model"`；`UnexpectedOwnedBy` 元素 `owned_by` 非 `"system"`；
+/// `InvalidId` 模型 `id` 为空或含 `'\0'`；`UnknownServiceStatus` 服务状态未知；
+/// `InvalidNumber` 数值字段缺失、非整数或为负；`UnknownField` 出现未知字段；`DuplicateId` 出现重复 `id`。
+#[allow(missing_docs, reason = "变体说明写在枚举文档里")]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ParseError {
+    #[error("JSON 格式非法：{0}")]
+    InvalidJson(String),
+    #[error("顶层 object 期望为 \"list\"，实际为 {found:?}")]
+    UnexpectedObject { found: String },
+    #[error("缺少 data 字段")]
+    MissingData,
+    #[error("第 {index} 条模型 object 期望为 \"model\"，实际为 {found:?}")]
+    UnexpectedElementObject { index: usize, found: String },
+    #[error("第 {index} 条模型 owned_by 期望为 \"system\"，实际为 {found:?}")]
+    UnexpectedOwnedBy { index: usize, found: String },
+    #[error("第 {index} 条模型 id 非法：{id:?}")]
+    InvalidId { index: usize, id: String },
+    #[error("第 {index} 条模型 {id:?} 状态未知：{found:?}")]
+    UnknownServiceStatus {
+        index: usize,
+        id: String,
+        found: String,
+    },
+    #[error("第 {index} 条模型 {field} 不是非负整数")]
+    InvalidNumber {
+        index: usize,
+        field: &'static str,
+    },
+    #[error("遇到未知字段：{name:?}")]
+    UnknownField { name: String },
+    #[error("重复的模型 id：{id:?}")]
+    DuplicateId { id: String },
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawList {
+    object: String,
+    data: Option<Vec<RawModel>>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawModel {
+    id: String,
+    object: String,
+    created: Option<Value>,
+    owned_by: String,
+    context_length: Option<Value>,
+    max_tokens: Option<Value>,
+    service_status: String,
+}
+fn map_json_err(err: serde_json::Error) -> ParseError {
+    let msg = err.to_string();
+    let rest = msg.strip_prefix("unknown field `");
+    if let Some((name, _)) = rest.and_then(|r| r.split_once('`')) {
+        let name = name.to_owned();
+        ParseError::UnknownField { name }
+    } else {
+        ParseError::InvalidJson(msg)
+    }
+}
+/// 解析七牛云 `GET /v1/models` 响应正文为有序、去重的 [`QiniuModelList`]。
+///
+/// # Errors
+///
+/// JSON 非法、出现未知字段、字段取值或类型不合法或存在重复 `id` 时返回对应 [`ParseError`]。
+pub fn parse_qiniu_model_list(body: &str) -> Result<QiniuModelList, ParseError> {
+    let raw: RawList = serde_json::from_str(body).map_err(map_json_err)?;
+    if raw.object != "list" {
+        return Err(ParseError::UnexpectedObject { found: raw.object });
+    }
+    let Some(data) = raw.data else {
+        return Err(ParseError::MissingData);
+    };
+    let mut by_id = BTreeMap::new();
+    for (index, item) in data.into_iter().enumerate() {
+        if item.object != "model" {
+            let found = item.object;
+            return Err(ParseError::UnexpectedElementObject { index, found });
+        }
+        if item.owned_by != "system" {
+            let found = item.owned_by;
+            return Err(ParseError::UnexpectedOwnedBy { index, found });
+        }
+        let Ok(id) = ChannelModelName::new(item.id.as_str()) else {
+            let id = item.id;
+            return Err(ParseError::InvalidId { index, id });
+        };
+        for (field, val) in [
+            ("created", item.created.as_ref()),
+            ("context_length", item.context_length.as_ref()),
+            ("max_tokens", item.max_tokens.as_ref()),
+        ] {
+            if val.and_then(Value::as_u64).is_none() {
+                return Err(ParseError::InvalidNumber { index, field });
+            }
+        }
+        let status = match item.service_status.as_str() {
+            "available" => QiniuServiceStatus::Available,
+            "unavailable" => QiniuServiceStatus::Unavailable,
+            _ => {
+                let (id, found) = (id.as_str().to_owned(), item.service_status);
+                return Err(ParseError::UnknownServiceStatus { index, id, found });
+            }
+        };
+        match by_id.entry(id) {
+            Entry::Vacant(slot) => {
+                slot.insert(status);
+            }
+            Entry::Occupied(existing) => {
+                let id = existing.key().as_str().to_owned();
+                return Err(ParseError::DuplicateId { id });
+            }
+        }
+    }
+    let entries = by_id
+        .into_iter()
+        .map(|(id, status)| QiniuModelEntry::new(id, status))
+        .collect();
+    Ok(QiniuModelList { entries })
+}
