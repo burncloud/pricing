@@ -1960,7 +1960,12 @@ fn propose_selling_uses_the_model_or_channel_discount_ratio() -> TestResult {
         let off = official("o-100", 100, orig);
         let mod_scope = DiscountScope::Model(off.model.clone());
         pv_ok(store.insert_official(off).await)?;
-        for ch in ["pick-model", "pick-model-low", "chan-only-ok", "chan-only-low"] {
+        for ch in [
+            "pick-model",
+            "pick-model-low",
+            "chan-only-ok",
+            "chan-only-low",
+        ] {
             put_coeff(&store, &format!("k-{ch}"), ch, ratio(85, 100), 100).await?;
         }
         let ch_scope = DiscountScope::Channel;
