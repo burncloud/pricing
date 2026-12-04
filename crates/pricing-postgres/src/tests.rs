@@ -8,9 +8,12 @@ use billing::model::{
 use billing::ports::PriceVersions;
 use kernel::model::{ChannelId, Currency, ModelId, Money, PlatformId, UnixMillis};
 
+use pricing_guard::{BlockReason, ChangeThreshold, PriceKind};
+
 use crate::{
-    decode_candidate_discount, CalcError, CandidateDiscount, PostgresPriceVersions, ProposeError,
-    SaleCoefficientVersion, StoreError, MIGRATIONS_TABLE, NO_DISCOUNT_VERSION_ID,
+    decode_candidate_discount, CalcError, CandidateDiscount, PostgresPriceVersions, PromoteError,
+    PromoteOutcome, ProposeError, SaleCoefficientVersion, StoreError, MIGRATIONS_TABLE,
+    NO_DISCOUNT_VERSION_ID,
 };
 
 fn block(future: impl Future<Output = ()>) {
@@ -2017,6 +2020,123 @@ fn propose_selling_rejects_stored_zero_numerator_coefficient() -> TestResult {
             Err(ProposeError::Calc(CalcError::ZeroNumerator))
         ));
         assert_eq!(count(store.pool(), "selling_candidate_versions").await, 0);
+        Ok(())
+    })
+}
+
+type Seed = (PostgresPriceVersions, SellingPriceVersion, SellingPriceVersion);
+
+async fn seed_price_drop() -> Result<Seed, Box<dyn std::error::Error>> {
+    let store = fresh_store().await?;
+    let p0 = prices(Currency::Usd, 1_000_000_000, 200_000_000, 4_000_000_000);
+    let p1 = prices(Currency::Usd, 600_000_000, 120_000_000, 2_400_000_000);
+    pv_ok(store.insert_official(official("o-100", 100, p0)).await)?;
+    pv_ok(store.insert_official(official("o-150", 150, p1)).await)?;
+    let old = selling("s-100", 100, p0);
+    pv_ok(store.insert_selling(old.clone()).await)?;
+    let cand = propose_at(&store, "qiniu", ratio(1, 1), 200, "c-200").await?;
+    Ok((store, old, cand))
+}
+
+fn assert_no_cand<T: std::fmt::Debug>(res: Result<T, PromoteError>) {
+    let Err(PromoteError::Store(err)) = res else {
+        panic!("expected Store error, got {res:?}");
+    };
+    assert_eq!(code(&err), "none");
+}
+
+#[test]
+fn promote_candidate_auto_passes_and_the_table_lists_only_effective_prices() -> TestResult {
+    run_pg(async {
+        let (store, old, cand) = seed_price_drop().await?;
+        let (ch, m, t) = (&cand.channel, &cand.model, ChangeThreshold::default());
+        let u200 = UnixMillis(200);
+        let got = store.promote_candidate(ch, m, u200, t).await?;
+        assert_eq!(got, PromoteOutcome::Promoted(cand.clone()));
+        assert_eq!(selling_row(&store, ch, m, 200).await, cand);
+        assert_eq!(selling_row(&store, ch, m, 199).await, old);
+        let disc = decode_candidate_discount(&cand.discount);
+        assert_eq!(disc, CandidateDiscount::NoDiscount);
+        assert_eq!(pv_ok(store.candidate_at(ch, m, u200).await)?, cand);
+        let dir = propose_at(&store, "direct", ratio(1, 1), 200, "c-direct").await?;
+        let first = store.promote_candidate(&dir.channel, m, u200, t).await?;
+        assert_eq!(first, PromoteOutcome::Promoted(dir.clone()));
+        assert_eq!(selling_row(&store, &dir.channel, m, 200).await, dir);
+        Ok(())
+    })
+}
+
+#[test]
+fn promote_candidate_blocks_a_big_change_and_keeps_the_old_price() -> TestResult {
+    run_pg(async {
+        let (store, old, cand) = seed_price_drop().await?;
+        let (ch, m, t30) = (&cand.channel, &cand.model, ChangeThreshold::new(30)?);
+        let u200 = UnixMillis(200);
+        let got = store.promote_candidate(ch, m, u200, t30).await?;
+        let change = |kind, previous, current| BlockReason::PriceChange {
+            kind,
+            previous,
+            current,
+            threshold: t30,
+        };
+        let want = vec![
+            change(PriceKind::Input, 1_000_000_000, 600_000_000),
+            change(PriceKind::CachedInput, 200_000_000, 120_000_000),
+            change(PriceKind::Output, 4_000_000_000, 2_400_000_000),
+        ];
+        assert_eq!(got, PromoteOutcome::Blocked(want));
+        assert_eq!(selling_row(&store, ch, m, 200).await, old);
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 1);
+        assert_eq!(pv_ok(store.candidate_at(ch, m, u200).await)?, cand);
+        Ok(())
+    })
+}
+
+#[test]
+fn confirm_candidate_writes_a_blocked_price_from_the_confirmation_time() -> TestResult {
+    run_pg(async {
+        let (store, old, cand) = seed_price_drop().await?;
+        let (ch, m, t30) = (&cand.channel, &cand.model, ChangeThreshold::new(30)?);
+        let (u200, u250, u300) = (UnixMillis(200), UnixMillis(250), UnixMillis(300));
+        let blocked = store.promote_candidate(ch, m, u200, t30).await?;
+        assert!(matches!(blocked, PromoteOutcome::Blocked(_)));
+        let p_new = prices(Currency::Usd, 600_000_000, 120_000_000, 2_400_000_000);
+        let want = want_cand("c-200", 250, p_new, "o-150", "pricing:no-discount");
+        assert_eq!(store.confirm_candidate(ch, m, u200, u250).await?, want);
+        assert_eq!(selling_row(&store, ch, m, 249).await, old);
+        assert_eq!(selling_row(&store, ch, m, 250).await, want);
+        assert!(store.confirm_candidate(ch, m, u200, u250).await.is_err());
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 2);
+        assert_no_cand(store.confirm_candidate(ch, m, u250, u300).await);
+        Ok(())
+    })
+}
+
+#[test]
+fn confirm_candidate_still_rejects_missing_or_zero_price() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
+        let (u100, u300, u400) = (UnixMillis(100), UnixMillis(300), UnixMillis(400));
+        assert_no_cand(store.confirm_candidate(&ch, &m, u100, u100).await);
+        let z1 = selling("c-zero", 300, prices(Currency::Usd, 5, 0, 7));
+        let z2 = selling("c-zero2", 400, prices(Currency::Usd, 0, 3, 0));
+        pv_ok(store.insert_candidate(z1).await)?;
+        pv_ok(store.insert_candidate(z2).await)?;
+        let zero = |kind| BlockReason::ZeroPrice { kind };
+        let zc = vec![zero(PriceKind::CachedInput)];
+        let zb = vec![zero(PriceKind::Input), zero(PriceKind::Output)];
+        for (u, want) in [(u300, zc.clone()), (u400, zb)] {
+            let res = store.confirm_candidate(&ch, &m, u, u).await;
+            let Err(PromoteError::Rejected(reasons)) = res else {
+                panic!("expected rejected, got {res:?}");
+            };
+            assert_eq!(reasons, want);
+        }
+        let t = ChangeThreshold::new(10_000)?;
+        let p1 = store.promote_candidate(&ch, &m, u300, t).await?;
+        assert_eq!(p1, PromoteOutcome::Blocked(zc));
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 0);
         Ok(())
     })
 }
