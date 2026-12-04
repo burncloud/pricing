@@ -26,7 +26,8 @@ use pricing_qiniu::{
 type TestResult = Result<(), Box<dyn Error>>;
 type SinkState = (Option<QiniuModelList>, Vec<(QiniuChannelKey, UnixMillis)>);
 
-const FIXTURE: &str = include_str!("fixtures/qiniu_models.json");
+const FIXTURE: &str =
+    r#"{"object":"list","data":[{"id":"meituan/longcat-flash-lite","object":"model","created":1770370439,"owned_by":"system","context_length":256000,"max_tokens":320000,"service_status":"available"},{"id":"qwen3-vl-30b-a3b-thinking","object":"model","created":1770629483,"owned_by":"system","context_length":128000,"max_tokens":320000,"service_status":"available"},{"id":"deepseek-v3","object":"model","created":1755051424,"owned_by":"system","context_length":128000,"max_tokens":16000,"service_status":"unavailable"},{"id":"qwen3-next-80b-a3b-thinking","object":"model","created":1757662142,"owned_by":"system","context_length":131072,"max_tokens":32768,"service_status":"available"},{"id":"MiniMax-M1","object":"model","created":1754380642,"owned_by":"system","context_length":1000000,"max_tokens":80000,"service_status":"available"},{"id":"qwen-max-2025-01-25","object":"model","created":1754380642,"owned_by":"system","context_length":128000,"max_tokens":4096,"service_status":"available"}]}"#;
 const OFFERED: [&str; 5] = [
     "MiniMax-M1",
     "meituan/longcat-flash-lite",
@@ -136,9 +137,15 @@ fn parse_rejects_unknown_fields_and_invalid_inputs() {
     let one = |v: String| list_json(&[v]);
     let rep = |a: &str, b: &str| one(ok.replace(a, b));
     let chk = |b: &str, e: ParseError| assert_eq!(parse_qiniu_model_list(b), Err(e), "{b}");
-    assert!(matches!(parse_qiniu_model_list("{bad"), Err(InvalidJson(_))));
+    assert!(matches!(
+        parse_qiniu_model_list("{bad"),
+        Err(InvalidJson(_))
+    ));
     let non_arr = r#"{"object":"list","data":{}}"#;
-    assert!(matches!(parse_qiniu_model_list(non_arr), Err(InvalidJson(_))));
+    assert!(matches!(
+        parse_qiniu_model_list(non_arr),
+        Err(InvalidJson(_))
+    ));
     let extra = UnknownField { name: s("extra") };
     chk(r#"{"object":"list","data":[],"extra":1}"#, extra.clone());
     let b = rep(r#""available"}"#, r#""available","extra":1}"#);
@@ -179,13 +186,22 @@ fn parse_rejects_unknown_fields_and_invalid_inputs() {
 fn diff_tracks_discovered_and_delisting_candidates() -> TestResult {
     let base = parse_qiniu_model_list(FIXTURE)?;
     let empty_diff = ModelListDiff::new(vec![], vec![]);
-    assert_eq!(diff_model_lists(None, &base), ModelListDiff::new(cms(&OFFERED)?, vec![]));
+    assert_eq!(
+        diff_model_lists(None, &base),
+        ModelListDiff::new(cms(&OFFERED)?, vec![])
+    );
     assert_eq!(diff_model_lists(Some(&base), &base), empty_diff);
     let one = make(&[("a", "available")])?;
     let two = make(&[("a", "available"), ("b", "available")])?;
     let upper = make(&[("A", "available")])?;
-    assert_eq!(diff_model_lists(Some(&one), &two), ModelListDiff::new(cms(&["b"])?, vec![]));
-    assert_eq!(diff_model_lists(Some(&two), &one), ModelListDiff::new(vec![], cms(&["b"])?));
+    assert_eq!(
+        diff_model_lists(Some(&one), &two),
+        ModelListDiff::new(cms(&["b"])?, vec![])
+    );
+    assert_eq!(
+        diff_model_lists(Some(&two), &one),
+        ModelListDiff::new(vec![], cms(&["b"])?)
+    );
     assert_eq!(
         diff_model_lists(Some(&one), &upper),
         ModelListDiff::new(cms(&["A"])?, cms(&["a"])?)
@@ -211,7 +227,10 @@ fn source_integrates_with_run_once() -> TestResult {
     run(async {
         assert_eq!(QINIU_CHANNEL_ID, "qiniu");
         assert_eq!(QINIU_MODEL_LIST_SOURCE_ID, "qiniu-model-list");
-        assert_eq!(pricing_qiniu::QINIU_MODELS_URL, "https://api.qnaigc.com/v1/models");
+        assert_eq!(
+            pricing_qiniu::QINIU_MODELS_URL,
+            "https://api.qnaigc.com/v1/models"
+        );
         assert_eq!(QINIU_CHANNEL_KEY.as_str(), "qiniu");
         assert_eq!(QINIU_CHANNEL_KEY.to_channel_id(), ChannelId("qiniu".into()));
         assert_eq!(QINIU_CHANNEL_KEY.to_string(), "qiniu");
@@ -240,7 +259,10 @@ fn source_integrates_with_run_once() -> TestResult {
             }
         );
         assert_eq!(lock(&sink.0).0, Some(parse_qiniu_model_list(FIXTURE)?));
-        assert_eq!(lock(&sink.0).1, vec![(QINIU_CHANNEL_KEY, UnixMillis(1_000))]);
+        assert_eq!(
+            lock(&sink.0).1,
+            vec![(QINIU_CHANNEL_KEY, UnixMillis(1_000))]
+        );
         assert!(fs.take().is_empty());
         *lock(&clk.0) = 2_000;
         let out = run_once(&src, &sink, &fs, &clk).await;
@@ -249,13 +271,19 @@ fn source_integrates_with_run_once() -> TestResult {
         assert_eq!(run_once(&src, &sink, &fs, &clk).await, RunOutcome::Failed);
         let f1 = fs.take();
         let err = SourceError::Fetch("timeout".into());
-        assert_eq!((f1.len(), &f1[0].source, f1[0].at), (1, &sid, UnixMillis(3_000)));
+        assert_eq!(
+            (f1.len(), &f1[0].source, f1[0].at),
+            (1, &sid, UnixMillis(3_000))
+        );
         assert_eq!(f1[0].reason, FailureReason::Source(err));
         *lock(&clk.0) = 4_000;
         assert_eq!(run_once(&src, &sink, &fs, &clk).await, RunOutcome::Failed);
         let f2 = fs.take();
         assert_eq!(f2.len(), 1);
-        assert!(matches!(f2[0].reason, FailureReason::Source(SourceError::Parse(_))));
+        assert!(matches!(
+            f2[0].reason,
+            FailureReason::Source(SourceError::Parse(_))
+        ));
         assert_eq!(lock(&sink.0).1.len(), 1);
         Ok(())
     })

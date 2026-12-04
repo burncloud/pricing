@@ -93,10 +93,7 @@ pub enum ParseError {
         found: String,
     },
     #[error("第 {index} 条模型 {field} 不是非负整数")]
-    InvalidNumber {
-        index: usize,
-        field: &'static str,
-    },
+    InvalidNumber { index: usize, field: &'static str },
     #[error("遇到未知字段：{name:?}")]
     UnknownField { name: String },
     #[error("重复的模型 id：{id:?}")]
@@ -119,7 +116,7 @@ struct RawModel {
     max_tokens: Option<Value>,
     service_status: String,
 }
-fn map_json_err(err: serde_json::Error) -> ParseError {
+fn map_json_err(err: &serde_json::Error) -> ParseError {
     let msg = err.to_string();
     let rest = msg.strip_prefix("unknown field `");
     if let Some((name, _)) = rest.and_then(|r| r.split_once('`')) {
@@ -135,7 +132,7 @@ fn map_json_err(err: serde_json::Error) -> ParseError {
 ///
 /// JSON 非法、出现未知字段、字段取值或类型不合法或存在重复 `id` 时返回对应 [`ParseError`]。
 pub fn parse_qiniu_model_list(body: &str) -> Result<QiniuModelList, ParseError> {
-    let raw: RawList = serde_json::from_str(body).map_err(map_json_err)?;
+    let raw: RawList = serde_json::from_str(body).map_err(|e| map_json_err(&e))?;
     if raw.object != "list" {
         return Err(ParseError::UnexpectedObject { found: raw.object });
     }
