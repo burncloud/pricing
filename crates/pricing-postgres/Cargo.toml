@@ -5,10 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "价格版本存储：官网价、渠道折扣、渠道售价系数、售价与候选售价，只插入，按时刻查询。"
+description = "价格版本存储：官网价、渠道折扣、渠道售价系数、售价与候选售价，只插入，按时刻查询；候选经异常检测后转生效。"
 
 [dependencies]
 kernel = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
+pricing-guard = { path = "../pricing-guard", version = "=0.1.0" }
 billing = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate"] }
 thiserror = "=2.0.21"

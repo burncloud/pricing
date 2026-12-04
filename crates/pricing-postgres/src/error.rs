@@ -1,4 +1,5 @@
 use billing::errors::PriceVersionError;
+use pricing_guard::BlockReason;
 
 use crate::CalcError;
 
@@ -46,4 +47,17 @@ pub enum ProposeError {
     Calc(#[from] CalcError),
     #[error("价格版本存储失败：{0:?}")]
     Store(PriceVersionError<StoreError>),
+}
+
+/// 候选售价转生效失败。
+///
+/// `Store` 是读取候选、读取当前生效价或写入生效价时存储层拒绝或失败，没有该候选也在这里（`PriceVersionRejection::NoEffectiveVersion`）。`Rejected` 是确认入口发现候选缺价或有单价为 0，附带 pricing-guard 给出的原因；确认也不放行。
+#[allow(missing_docs, reason = "变体说明写在枚举文档里")]
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum PromoteError {
+    #[error("价格版本存储失败：{0:?}")]
+    Store(PriceVersionError<StoreError>),
+    #[error("缺价或单价为 0，确认也不放行：{0:?}")]
+    Rejected(Vec<BlockReason>),
 }
