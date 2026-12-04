@@ -1,11 +1,13 @@
 //! 七牛云模型清单适配。
 //!
-//! 对接公开接口 `GET https://api.qnaigc.com/v1/models`（无需鉴权），提供严格解析、
-//! `pricing-fetch` 抓取源适配、前后清单在售变动对比与 `pricing-mapping` 批量映射入口。
+//! 对接公开接口 `GET https://api.qnaigc.com/v1/models`（无需鉴权），提供严格解析（含最大输出
+//! token 数 `max_tokens`）、`pricing-fetch` 抓取源适配、前后清单在售变动对比、
+//! `pricing-mapping` 批量映射入口与最大输出 token 数分类。
 
 #![forbid(unsafe_code)]
 
 mod diff;
+mod output;
 mod parse;
 mod source;
 
@@ -13,8 +15,10 @@ use kernel::model::ChannelId;
 use pricing_mapping::{MappingBatch, MappingTable};
 
 pub use diff::{diff_model_lists, ModelListDiff};
+pub use output::{classify_output_limits, MissingMaxOutput, OutputLimitBatch, OutputLimitEntry};
 pub use parse::{
-    parse_qiniu_model_list, ParseError, QiniuModelEntry, QiniuModelList, QiniuServiceStatus,
+    parse_qiniu_model_list, MaxOutputTokens, ParseError, QiniuModelEntry, QiniuModelList,
+    QiniuServiceStatus,
 };
 pub use source::{QiniuChannelKey, QiniuModelListSource, QINIU_CHANNEL_KEY};
 
