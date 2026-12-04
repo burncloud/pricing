@@ -714,6 +714,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pricing-mapping"
+version = "0.1.0"
+dependencies = [
+ "kernel",
+ "thiserror",
+]
+
+[[package]]
 name = "pricing-openai"
 version = "0.1.0"
 dependencies = [
