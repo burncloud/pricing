@@ -1,0 +1,15 @@
+[package]
+name = "pricing-mapping"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "渠道模型名到官网模型的精确规则映射：仅做同名与显式精确规则匹配，不做猜测，未命中与歧义交由异常检测。"
+
+[dependencies]
+kernel = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
+thiserror = "=2.0.21"
+
+[lints]
+workspace = true
