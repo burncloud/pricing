@@ -135,6 +135,14 @@ impl PriceKind {
             Self::Output => prices.output,
         }
     }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::CachedInput => "cached_input",
+            Self::Output => "output",
+        }
+    }
 }
 
 /// 异常检测的纯逻辑判定输入。
@@ -224,6 +232,24 @@ pub enum BlockReason {
         current: u64,
         threshold: ChangeThreshold,
     },
+}
+
+impl BlockReason {
+    /// 返回稳定的文字编码，用于结构化日志与待确认队列：`fetch_failed`、`mapping_failed`、`missing_price`，以及带单价类别的 `zero_price:<类别>`、`currency_mismatch:<类别>`、`zero_previous_price:<类别>`、`price_change:<类别>`、`price_change_overflow:<类别>`；类别为 `input`、`cached_input`、`output`。
+    #[must_use]
+    pub fn code(&self) -> String {
+        let (prefix, kind) = match *self {
+            Self::FetchFailed => return "fetch_failed".to_owned(),
+            Self::MappingFailed => return "mapping_failed".to_owned(),
+            Self::MissingPrice => return "missing_price".to_owned(),
+            Self::ZeroPrice { kind } => ("zero_price", kind),
+            Self::CurrencyMismatch { kind, .. } => ("currency_mismatch", kind),
+            Self::ZeroPreviousPrice { kind, .. } => ("zero_previous_price", kind),
+            Self::PriceChange { kind, .. } => ("price_change", kind),
+            Self::PriceChangeOverflow { kind, .. } => ("price_change_overflow", kind),
+        };
+        format!("{prefix}:{}", kind.label())
+    }
 }
 
 /// 异常检测判定结论。

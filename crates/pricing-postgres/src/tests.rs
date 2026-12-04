@@ -8,12 +8,12 @@ use billing::model::{
 use billing::ports::PriceVersions;
 use kernel::model::{ChannelId, Currency, ModelId, Money, PlatformId, UnixMillis};
 
-use pricing_guard::{BlockReason, ChangeThreshold, PriceKind};
+use pricing_guard::{BlockReason, ChangeThreshold, FetchStatus, MappingStatus, PriceKind};
 
 use crate::{
-    decode_candidate_discount, CalcError, CandidateDiscount, PostgresPriceVersions, PromoteError,
-    PromoteOutcome, ProposeError, SaleCoefficientVersion, StoreError, MIGRATIONS_TABLE,
-    NO_DISCOUNT_VERSION_ID,
+    decode_candidate_discount, CalcError, CandidateCheck, CandidateDiscount, PendingConfirmation,
+    PostgresPriceVersions, PromoteError, PromoteOutcome, ProposeError, ReviewOutcome,
+    SaleCoefficientVersion, StoreError, WriteAlertSink, MIGRATIONS_TABLE, NO_DISCOUNT_VERSION_ID,
 };
 
 fn block(future: impl Future<Output = ()>) {
@@ -424,7 +424,7 @@ fn official_versions_follow_time_and_reject_mutation() {
                 .concat(),
             )
             .await,
-            "1,official|2,discount|3,selling|4,selling_candidates|5,channel_sale_coefficients|6,discount_reserved_id"
+            "1,official|2,discount|3,selling|4,selling_candidates|5,channel_sale_coefficients|6,discount_reserved_id|7,pending_confirmations"
         );
         assert_eq!(
             columns(store.pool(), "official_price_versions").await,
@@ -2141,6 +2141,198 @@ fn confirm_candidate_still_rejects_missing_or_zero_price() -> TestResult {
         let p1 = store.promote_candidate(&ch, &m, u300, t).await?;
         assert_eq!(p1, PromoteOutcome::Blocked(zc));
         assert_eq!(count(store.pool(), "selling_price_versions").await, 0);
+        Ok(())
+    })
+}
+
+fn check(
+    id: &str,
+    at: u64,
+    fetch: FetchStatus,
+    mapping: MappingStatus,
+    threshold: ChangeThreshold,
+) -> CandidateCheck {
+    CandidateCheck::new(
+        id.into(),
+        ChannelId("qiniu".into()),
+        ModelId("gpt-4o-mini".into()),
+        UnixMillis(at),
+        fetch,
+        mapping,
+        threshold,
+    )
+}
+
+fn alert_text(sink: WriteAlertSink<Vec<u8>>) -> Result<String, std::string::FromUtf8Error> {
+    String::from_utf8(sink.into_inner())
+}
+
+#[test]
+fn review_candidate_queues_a_price_change_and_alerts() -> TestResult {
+    run_pg(async {
+        let (store, old, cand) = seed_price_drop().await?;
+        let (ch, m) = (&cand.channel, &cand.model);
+        let sink = WriteAlertSink::new(Vec::new());
+        let input = check(
+            "q-1",
+            200,
+            FetchStatus::Succeeded,
+            MappingStatus::Mapped,
+            ChangeThreshold::default(),
+        );
+        let got = store.review_candidate(&input, &sink).await?;
+        let want = PendingConfirmation {
+            id: "q-1".into(),
+            channel: ChannelId("qiniu".into()),
+            model: ModelId("gpt-4o-mini".into()),
+            candidate_at: Some(UnixMillis(200)),
+            created_at: UnixMillis(200),
+            reasons: vec![
+                "price_change:input".into(),
+                "price_change:cached_input".into(),
+                "price_change:output".into(),
+            ],
+        };
+        assert_eq!(got, ReviewOutcome::Queued(want.clone()));
+        assert_eq!(selling_row(&store, ch, m, 200).await, old);
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 1);
+        assert_eq!(pv_ok(store.pending_confirmations().await)?, vec![want]);
+        reject_table(store.pool(), "pending_confirmations", "q-1").await;
+        let dup = store.review_candidate(&input, &sink).await;
+        let Err(PromoteError::Store(err)) = dup else {
+            panic!("expected duplicate id error, got {dup:?}");
+        };
+        assert_eq!(code(&err), "id");
+        assert_eq!(count(store.pool(), "pending_confirmations").await, 1);
+        let line = concat!(
+            "event=\"price_confirmation_pending\" id=\"q-1\" channel=\"qiniu\" ",
+            "model=\"gpt-4o-mini\" at=200 candidate_at=200 ",
+            "reasons=\"price_change:input,price_change:cached_input,price_change:output\"\n",
+        );
+        assert_eq!(alert_text(sink)?, line);
+        let (u200, u250) = (UnixMillis(200), UnixMillis(250));
+        let confirmed = store.confirm_candidate(ch, m, u200, u250).await?;
+        assert_eq!(confirmed.effective_at, u250);
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 2);
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_queues_fetch_and_mapping_failures_and_keeps_the_old_price() -> TestResult {
+    run_pg(async {
+        let (store, old, cand) = seed_price_drop().await?;
+        let (ch, m, t) = (&cand.channel, &cand.model, ChangeThreshold::default());
+        let (ok_f, fail_f) = (FetchStatus::Succeeded, FetchStatus::Failed);
+        let (mapped, unmapped) = (MappingStatus::Mapped, MappingStatus::Failed);
+        let sink = WriteAlertSink::new(Vec::new());
+        let c_fetch = check("q-2", 300, fail_f, mapped, t);
+        let c_map = check("q-3", 400, ok_f, unmapped, t);
+        let got_fetch = store.review_candidate(&c_fetch, &sink).await?;
+        let got_map = store.review_candidate(&c_map, &sink).await?;
+        let want_fetch = PendingConfirmation {
+            id: "q-2".into(),
+            channel: ChannelId("qiniu".into()),
+            model: ModelId("gpt-4o-mini".into()),
+            candidate_at: None,
+            created_at: UnixMillis(300),
+            reasons: vec!["fetch_failed".into()],
+        };
+        let want_map = PendingConfirmation {
+            id: "q-3".into(),
+            channel: ChannelId("qiniu".into()),
+            model: ModelId("gpt-4o-mini".into()),
+            candidate_at: None,
+            created_at: UnixMillis(400),
+            reasons: vec!["mapping_failed".into(), "missing_price".into()],
+        };
+        assert_eq!(got_fetch, ReviewOutcome::Queued(want_fetch.clone()));
+        assert_eq!(got_map, ReviewOutcome::Queued(want_map.clone()));
+        assert_eq!(selling_row(&store, ch, m, 400).await, old);
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 1);
+        let list = pv_ok(store.pending_confirmations().await)?;
+        assert_eq!(list, vec![want_fetch, want_map]);
+        let want_log = concat!(
+            "event=\"price_confirmation_pending\" id=\"q-2\" channel=\"qiniu\" ",
+            "model=\"gpt-4o-mini\" at=300 candidate_at=none reasons=\"fetch_failed\"\n",
+            "event=\"price_confirmation_pending\" id=\"q-3\" channel=\"qiniu\" ",
+            "model=\"gpt-4o-mini\" at=400 candidate_at=none ",
+            "reasons=\"mapping_failed,missing_price\"\n",
+        );
+        assert_eq!(alert_text(sink)?, want_log);
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_promotes_a_passing_candidate_and_does_not_queue() -> TestResult {
+    run_pg(async {
+        let (store, _, cand) = seed_price_drop().await?;
+        let (ch, m, t) = (&cand.channel, &cand.model, ChangeThreshold::new(70)?);
+        let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
+        let sink = WriteAlertSink::new(Vec::new());
+        let input = check("q-pass", 200, ok_f, mapped, t);
+        let got = store.review_candidate(&input, &sink).await?;
+        assert_eq!(got, ReviewOutcome::Promoted(cand.clone()));
+        assert_eq!(selling_row(&store, ch, m, 200).await, cand);
+        assert_eq!(pv_ok(store.pending_confirmations().await)?, Vec::new());
+        assert_eq!(alert_text(sink)?, "");
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_queues_missing_and_zero_price_and_confirm_still_rejects() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
+        let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
+        let t = ChangeThreshold::default();
+        let sink = WriteAlertSink::new(Vec::new());
+        let c_miss = check("q-4", 500, ok_f, mapped, t);
+        let got_miss = store.review_candidate(&c_miss, &sink).await?;
+        let want_miss = PendingConfirmation {
+            id: "q-4".into(),
+            channel: ch.clone(),
+            model: m.clone(),
+            candidate_at: None,
+            created_at: UnixMillis(500),
+            reasons: vec!["missing_price".into()],
+        };
+        assert_eq!(got_miss, ReviewOutcome::Queued(want_miss.clone()));
+        let zero = selling("c-zero", 300, prices(Currency::Usd, 5, 0, 7));
+        pv_ok(store.insert_candidate(zero).await)?;
+        let c_zero = check("q-5", 300, ok_f, mapped, t);
+        let got_zero = store.review_candidate(&c_zero, &sink).await?;
+        let want_zero = PendingConfirmation {
+            id: "q-5".into(),
+            channel: ch.clone(),
+            model: m.clone(),
+            candidate_at: Some(UnixMillis(300)),
+            created_at: UnixMillis(300),
+            reasons: vec!["zero_price:cached_input".into()],
+        };
+        assert_eq!(got_zero, ReviewOutcome::Queued(want_zero.clone()));
+        let u300 = UnixMillis(300);
+        let res = store.confirm_candidate(&ch, &m, u300, u300).await;
+        let Err(PromoteError::Rejected(reasons)) = res else {
+            panic!("expected rejected, got {res:?}");
+        };
+        let want_reason = BlockReason::ZeroPrice {
+            kind: PriceKind::CachedInput,
+        };
+        assert_eq!(reasons, vec![want_reason]);
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 0);
+        let queued = pv_ok(store.pending_confirmations().await)?;
+        assert_eq!(queued, vec![want_zero, want_miss]);
+        let want_log = concat!(
+            "event=\"price_confirmation_pending\" id=\"q-4\" channel=\"qiniu\" ",
+            "model=\"gpt-4o-mini\" at=500 candidate_at=none reasons=\"missing_price\"\n",
+            "event=\"price_confirmation_pending\" id=\"q-5\" channel=\"qiniu\" ",
+            "model=\"gpt-4o-mini\" at=300 candidate_at=300 ",
+            "reasons=\"zero_price:cached_input\"\n",
+        );
+        assert_eq!(alert_text(sink)?, want_log);
         Ok(())
     })
 }

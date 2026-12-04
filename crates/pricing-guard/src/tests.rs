@@ -471,3 +471,30 @@ fn table_u128_overflow_boundaries_and_reason_mapping() {
         })
     );
 }
+
+#[test]
+fn block_reason_codes_are_stable() {
+    let t50 = ChangeThreshold::default();
+    let (inp, cad, out) = (PriceKind::Input, PriceKind::CachedInput, PriceKind::Output);
+    let overflow = BlockReason::PriceChangeOverflow {
+        kind: inp,
+        previous: u64::MAX,
+        current: 1,
+        threshold: pct(10_000),
+    };
+    let cases = [
+        (BlockReason::FetchFailed, "fetch_failed"),
+        (BlockReason::MappingFailed, "mapping_failed"),
+        (BlockReason::MissingPrice, "missing_price"),
+        (zp(inp), "zero_price:input"),
+        (zp(cad), "zero_price:cached_input"),
+        (zp(out), "zero_price:output"),
+        (cm(inp, Currency::Cny, Currency::Usd), "currency_mismatch:input"),
+        (zprev(cad, 50), "zero_previous_price:cached_input"),
+        (chg(out, 100, 200, t50), "price_change:output"),
+        (overflow, "price_change_overflow:input"),
+    ];
+    for (reason, expected) in cases {
+        assert_eq!(reason.code(), expected);
+    }
+}

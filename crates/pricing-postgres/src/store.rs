@@ -50,6 +50,7 @@ pub(crate) const CANDIDATE_ID: &str = "selling_candidate_versions_pkey";
 pub(crate) const CANDIDATE_AT: &str = "selling_candidate_versions_effective_key";
 pub(crate) const COEFFICIENT_ID: &str = "channel_sale_coefficient_versions_pkey";
 pub(crate) const COEFFICIENT_AT: &str = "channel_sale_coefficient_versions_effective_key";
+const PENDING_ID: &str = "pending_confirmations_pkey";
 
 const INSERT_OFFICIAL: &str = concat!(
     "INSERT INTO official_price_versions (id, platform, model, ",
@@ -112,6 +113,15 @@ const SELECT_COEFFICIENT: &str = concat!(
     "WHERE channel = $1 AND effective_at <= $2 ",
     "ORDER BY effective_at DESC LIMIT 1",
 );
+const INSERT_PENDING: &str = concat!(
+    "INSERT INTO pending_confirmations (id, channel, model, ",
+    "candidate_at, created_at, reasons) ",
+    "VALUES ($1, $2, $3, $4, $5, $6)",
+);
+const SELECT_PENDING: &str = concat!(
+    "SELECT id, channel, model, candidate_at, created_at, reasons ",
+    "FROM pending_confirmations ORDER BY created_at, id",
+);
 
 /// 渠道售价系数版本。
 ///
@@ -149,6 +159,24 @@ impl SaleCoefficientVersion {
             origin,
         }
     }
+}
+
+/// 待确认队列里的一条记录。`candidate_at` 是被拦截候选的生效时刻（可交给 [`PostgresPriceVersions::confirm_candidate`]）；抓取失败、映射失败或没有候选时为 `None`，没有候选可确认。`reasons` 是 pricing-guard 的稳定编码（`BlockReason::code`），顺序与判定一致。
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingConfirmation {
+    /// 待确认记录标识，全表唯一。
+    pub id: String,
+    /// 渠道。
+    pub channel: ChannelId,
+    /// 模型。
+    pub model: ModelId,
+    /// 被拦截候选的生效时刻；抓取失败、映射失败或无候选时为 `None`。
+    pub candidate_at: Option<UnixMillis>,
+    /// 入队时刻。
+    pub created_at: UnixMillis,
+    /// 拦截原因的稳定编码列表，顺序与判定一致。
+    pub reasons: Vec<String>,
 }
 
 /// 官网价的 Postgres 存储。
@@ -198,6 +226,11 @@ impl PostgresPriceVersions {
                 6,
                 "discount_reserved_id",
                 include_str!("../migrations/0006_discount_reserved_id.sql"),
+            ),
+            migration(
+                7,
+                "pending_confirmations",
+                include_str!("../migrations/0007_pending_confirmations.sql"),
             ),
         ]);
         migrator.dangerous_set_table_name(MIGRATIONS_TABLE);
@@ -555,6 +588,50 @@ impl PostgresPriceVersions {
             .await
             .map_err(ProposeError::Store)?;
         Ok(candidate)
+    }
+
+    pub(crate) async fn insert_pending(
+        &self,
+        entry: &PendingConfirmation,
+    ) -> Result<(), PriceVersionError<StoreError>> {
+        texts(&[&entry.id, &entry.channel.0, &entry.model.0])
+            .map_err(PriceVersionError::Storage)?;
+        let candidate_at = entry
+            .candidate_at
+            .map(clock)
+            .transpose()
+            .map_err(PriceVersionError::Storage)?;
+        let created_at = clock(entry.created_at).map_err(PriceVersionError::Storage)?;
+        let reasons = entry.reasons.join(",");
+        sqlx::query(INSERT_PENDING)
+            .bind(entry.id.as_str())
+            .bind(entry.channel.0.as_str())
+            .bind(entry.model.0.as_str())
+            .bind(candidate_at)
+            .bind(created_at)
+            .bind(reasons.as_str())
+            .execute(&self.pool)
+            .await
+            .map_err(|error| map_insert(error, PENDING_ID, ""))?;
+        Ok(())
+    }
+
+    /// 列出待确认队列里的全部记录，按 `(created_at, id)` 升序排列。
+    ///
+    /// # Errors
+    ///
+    /// 读到空文本或无法还原的记录返回 [`StoreError::Corrupt`]，数据库失败返回 [`StoreError::Database`]。
+    pub async fn pending_confirmations(
+        &self,
+    ) -> Result<Vec<PendingConfirmation>, PriceVersionError<StoreError>> {
+        let rows = sqlx::query(SELECT_PENDING)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage)?;
+        rows.iter()
+            .map(read_pending)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(PriceVersionError::Storage)
     }
 }
 
@@ -958,6 +1035,26 @@ fn read_coefficient(row: &sqlx::postgres::PgRow) -> Result<SaleCoefficientVersio
         coefficient: read_ratio(i64_cell(row, "numerator")?, i64_cell(row, "denominator")?)?,
         effective_at: read_clock(i64_cell(row, "effective_at")?)?,
         origin: VersionOrigin(text_required(row, "origin")?),
+    })
+}
+
+fn read_pending(row: &sqlx::postgres::PgRow) -> Result<PendingConfirmation, StoreError> {
+    let candidate_at = row
+        .try_get::<Option<i64>, _>("candidate_at")
+        .map_err(database)?
+        .map(read_clock)
+        .transpose()?;
+    let reasons = text_required(row, "reasons")?
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    Ok(PendingConfirmation {
+        id: text_required(row, "id")?,
+        channel: ChannelId(text_required(row, "channel")?),
+        model: ModelId(text_required(row, "model")?),
+        candidate_at,
+        created_at: read_clock(i64_cell(row, "created_at")?)?,
+        reasons,
     })
 }
 
