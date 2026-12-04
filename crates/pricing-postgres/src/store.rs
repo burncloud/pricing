@@ -348,19 +348,23 @@ impl PostgresPriceVersions {
             .ok_or_else(missing)
     }
 
-    /// 按 `at` 时刻的官网价与渠道折扣计算并写入一条候选售价版本。
+    /// 按 `at` 时刻的官网价、渠道售价系数与渠道折扣计算并写入一条候选售价版本。
     ///
-    /// 折扣回退顺序：先查 `DiscountScope::Model(model)`，无当时生效版本再查 `DiscountScope::Channel`；两者都没有时返回错误且不写入。
+    /// 售价 = 官网 token 单价 × `coefficient`；进价 = 官网单价 × 渠道折扣；任一类售价低于进价时拒绝且不写入。
+    /// 渠道售价系数暂由调用方按渠道配置传入（例如七牛云 `1/1`），持久化配置留给后续。
+    /// 折扣回退顺序：先查 `DiscountScope::Model(model)`，无当时生效版本再查 `DiscountScope::Channel`；
+    /// 因 `SellingPriceVersion.discount` 与候选表 `discount` 列均为非空必填，两种范围均无生效折扣时仍返回 `NoEffectiveVersion` 且不写入。
     /// 计算结果写入 `selling_candidate_versions`，`official` 与 `discount` 记录所用版本 ID，`effective_at` 取 `at`。
     ///
     /// # Errors
     ///
-    /// 查不到官网价或两种范围折扣、写入冲突或存储层失败返回 [`ProposeError::Store`]；计算被拒绝（分母或分子为 0、售价为 0 或溢出）返回 [`ProposeError::Calc`]。失败时均不写入候选表。
+    /// 查不到官网价或两种范围折扣、写入冲突或存储层失败返回 [`ProposeError::Store`]；计算被拒绝（分母为 0、售价系数分子为 0、币种不一致、售价低于进价、售价为 0 或溢出）返回 [`ProposeError::Calc`]。失败时均不写入候选表。
     pub async fn propose_selling(
         &self,
         channel: &ChannelId,
         platform: &PlatformId,
         model: &ModelId,
+        coefficient: DiscountRatio,
         at: UnixMillis,
         candidate_id: SellingPriceVersionId,
     ) -> Result<SellingPriceVersion, ProposeError> {
@@ -377,7 +381,7 @@ impl PostgresPriceVersions {
                 .map_err(ProposeError::Store)?,
             Err(error) => return Err(ProposeError::Store(error)),
         };
-        let prices = selling_prices(official.prices, discount.ratio)?;
+        let prices = selling_prices(official.prices, coefficient, discount.ratio)?;
         let candidate = SellingPriceVersion {
             id: candidate_id,
             channel: channel.clone(),
