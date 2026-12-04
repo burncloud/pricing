@@ -8,7 +8,10 @@ use billing::model::{
 use billing::ports::PriceVersions;
 use kernel::model::{ChannelId, Currency, ModelId, Money, PlatformId, UnixMillis};
 
-use crate::{CalcError, PostgresPriceVersions, ProposeError, StoreError, MIGRATIONS_TABLE};
+use crate::{
+    CalcError, PostgresPriceVersions, ProposeError, SaleCoefficientVersion, StoreError,
+    MIGRATIONS_TABLE, NO_DISCOUNT_VERSION_ID,
+};
 
 fn block(future: impl Future<Output = ()>) {
     tokio::runtime::Builder::new_multi_thread()
@@ -417,7 +420,7 @@ fn official_versions_follow_time_and_reject_mutation() {
                 .concat(),
             )
             .await,
-            "1,official|2,discount|3,selling|4,selling_candidates"
+            "1,official|2,discount|3,selling|4,selling_candidates|5,channel_sale_coefficients"
         );
         assert_eq!(
             columns(store.pool(), "official_price_versions").await,
@@ -446,6 +449,7 @@ fn official_versions_follow_time_and_reject_mutation() {
             "discount_versions",
             "selling_price_versions",
             "selling_candidate_versions",
+            "channel_sale_coefficient_versions",
         ] {
             assert_eq!(data_types(store.pool(), table).await, "bigint,text");
         }
@@ -1637,14 +1641,14 @@ fn propose_selling_prefers_model_discount_falls_back_to_channel_and_isolates_sel
         );
         let (ch, m) = (ChannelId("qiniu".into()), off.model.clone());
         pv_ok(store.insert_official(off).await)?;
-        let none = propose_at(&store, "qiniu", full, 150, "cand-none").await;
-        assert!(matches!(
-            none,
-            Err(ProposeError::Store(PriceVersionError::Rejected(
-                PriceVersionRejection::NoEffectiveVersion
-            )))
-        ));
-        assert_eq!(count(store.pool(), "selling_candidate_versions").await, 0);
+        let p_orig = prices(Currency::Usd, 1_000_000_000, 100, 4_000_000_000);
+        let got_none = propose_at(&store, "qiniu", full, 120, "cand-none").await?;
+        let want_none = want_cand("cand-none", 120, p_orig, "o-100", NO_DISCOUNT_VERSION_ID);
+        assert_eq!(got_none, want_none);
+        let read_none = pv_ok(store.candidate_at(&ch, &m, UnixMillis(120)).await)?;
+        assert_eq!(read_none, want_none);
+        assert_err_code(store.selling_at(&ch, &m, UnixMillis(120)).await, "none");
+        assert_eq!(count(store.pool(), "selling_candidate_versions").await, 1);
         let d_ch = discount("d-ch-100", DiscountScope::Channel, 100, 9);
         let d_mod = discount("d-mod-300", DiscountScope::Model(m.clone()), 300, 8);
         pv_ok(store.insert_discount(d_ch).await)?;
@@ -1736,6 +1740,140 @@ fn propose_selling_rejects_errors_without_writing() -> TestResult {
             )))
         ));
         assert_eq!(count(store.pool(), "selling_candidate_versions").await, 0);
+        Ok(())
+    })
+}
+
+fn coeff(id: &str, ch: &str, coefficient: DiscountRatio, at: u64) -> SaleCoefficientVersion {
+    SaleCoefficientVersion::new(
+        id.into(),
+        ChannelId(ch.into()),
+        coefficient,
+        UnixMillis(at),
+        VersionOrigin("config".into()),
+    )
+}
+
+async fn coeff_row(
+    store: &PostgresPriceVersions,
+    ch: &ChannelId,
+    at: u64,
+) -> Result<SaleCoefficientVersion, String> {
+    pv_ok(store.sale_coefficient_at(ch, UnixMillis(at)).await)
+}
+
+async fn put_coeff(
+    store: &PostgresPriceVersions,
+    id: &str,
+    ch: &str,
+    r: DiscountRatio,
+    at: u64,
+) -> Result<SaleCoefficientVersion, String> {
+    let row = coeff(id, ch, r, at);
+    pv_ok(store.insert_sale_coefficient(row.clone()).await)?;
+    Ok(row)
+}
+
+async fn coeff_err(store: &PostgresPriceVersions, ch: &ChannelId, at: u64, want: &str) {
+    assert_err_code(store.sale_coefficient_at(ch, UnixMillis(at)).await, want);
+}
+
+#[test]
+fn sale_coefficient_timeline_rejections_and_immutability() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let tbl = "channel_sale_coefficient_versions";
+        assert_eq!(
+            columns(store.pool(), tbl).await,
+            "channel,denominator,effective_at,id,numerator,origin"
+        );
+        assert_eq!(data_types(store.pool(), tbl).await, "bigint,text");
+        let (ch, other) = (ChannelId("qiniu".into()), ChannelId("other".into()));
+        let k100 = put_coeff(&store, "k-100", "qiniu", ratio(1, 1), 100).await?;
+        let k300 = put_coeff(&store, "k-300", "qiniu", ratio(95, 100), 300).await?;
+        coeff_err(&store, &ch, 99, "none").await;
+        for (at, want) in [(100, &k100), (299, &k100), (300, &k300), (10_000, &k300)] {
+            assert_eq!(coeff_row(&store, &ch, at).await?, *want);
+        }
+        let k50 = put_coeff(&store, "k-50", "qiniu", ratio(98, 100), 50).await?;
+        assert_eq!(coeff_row(&store, &ch, 50).await?, k50);
+        coeff_err(&store, &other, 300, "none").await;
+        let k_other = put_coeff(&store, "k-other", "other", ratio(9, 10), 100).await?;
+        assert_eq!(coeff_row(&store, &other, 300).await?, k_other);
+        assert_eq!(coeff_row(&store, &ch, 300).await?, k300);
+        let mut no_origin = coeff("k-no-org", "qiniu", ratio(1, 1), 500);
+        no_origin.origin = VersionOrigin(String::new());
+        let before = count(store.pool(), tbl).await;
+        for (expected, bad) in [
+            ("duplicate", coeff("k-dup-at", "qiniu", ratio(9, 10), 100)),
+            ("id", coeff("k-100", "qiniu", ratio(9, 10), 400)),
+            ("empty", coeff("", "qiniu", ratio(1, 1), 500)),
+            ("empty", coeff("k-no-ch", "", ratio(1, 1), 500)),
+            ("empty", no_origin),
+            ("zero", coeff("k-zero-den", "qiniu", ratio(1, 0), 500)),
+        ] {
+            assert_err_code(store.insert_sale_coefficient(bad).await, expected);
+            assert_eq!(count(store.pool(), tbl).await, before);
+        }
+        let empty = ChannelId(String::new());
+        coeff_err(&store, &empty, 100, "empty").await;
+        coeff_err(&store, &ch, u64::MAX, "none").await;
+        let k_zero = put_coeff(&store, "k-zero-num", "zero-ch", ratio(0, 10), 100).await?;
+        assert_eq!(coeff_row(&store, &k_zero.channel, 100).await?, k_zero);
+        reject_table(store.pool(), tbl, "k-100").await;
+        assert_eq!(coeff_row(&store, &ch, 100).await?, k100);
+        Ok(())
+    })
+}
+
+#[test]
+fn propose_selling_uses_stored_coefficient_and_no_discount_fallback() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let cands = "selling_candidate_versions";
+        let orig = prices(Currency::Usd, 1_000_000_000, 200_000_000, 4_000_000_000);
+        let scaled = prices(Currency::Usd, 950_000_000, 190_000_000, 3_800_000_000);
+        let off = official("o-100", 100, orig);
+        let (ch, m) = (ChannelId("qiniu".into()), off.model.clone());
+        pv_ok(store.insert_official(off).await)?;
+        let d_ch = discount("d-ch-100", DiscountScope::Channel, 100, 9);
+        pv_ok(store.insert_discount(d_ch).await)?;
+        put_coeff(&store, "k-100", "qiniu", ratio(95, 100), 100).await?;
+        let got = propose_at(&store, "qiniu", ratio(1, 1), 150, "cand-150").await?;
+        let want = want_cand("cand-150", 150, scaled, "o-100", "d-ch-100");
+        assert_eq!(got, want);
+        let read = pv_ok(store.candidate_at(&ch, &m, UnixMillis(150)).await)?;
+        assert_eq!(read, want);
+        put_coeff(&store, "k-300", "qiniu", ratio(1, 1), 300).await?;
+        let got_full = propose_at(&store, "qiniu", ratio(1, 1), 350, "cand-350").await?;
+        let want_full = want_cand("cand-350", 350, orig, "o-100", "d-ch-100");
+        assert_eq!(got_full, want_full);
+        let mut d_low = discount("d-low-100", DiscountScope::Channel, 100, 8);
+        d_low.channel = ChannelId("low-ch".into());
+        pv_ok(store.insert_discount(d_low).await)?;
+        put_coeff(&store, "k-low-100", "low-ch", ratio(75, 100), 100).await?;
+        put_coeff(&store, "k-nd-100", "nodisc-low", ratio(95, 100), 100).await?;
+        let before = count(store.pool(), cands).await;
+        for (chan, id) in [("low-ch", "cand-low"), ("nodisc-low", "cand-nd-low")] {
+            let result = propose_at(&store, chan, ratio(1, 1), 150, id).await;
+            assert!(matches!(
+                result,
+                Err(ProposeError::Calc(CalcError::BelowCost))
+            ));
+            assert_eq!(count(store.pool(), cands).await, before);
+        }
+        let got_dir = propose_at(&store, "direct", ratio(1, 1), 150, "cand-direct").await?;
+        let direct = ChannelId("direct".into());
+        let mut want_dir = want_cand("cand-direct", 150, orig, "o-100", NO_DISCOUNT_VERSION_ID);
+        want_dir.channel = direct.clone();
+        assert_eq!(got_dir, want_dir);
+        assert_eq!(count(store.pool(), cands).await, before + 1);
+        let sell_res = store.selling_at(&direct, &m, UnixMillis(150)).await;
+        assert_err_code(sell_res, "none");
+        let trait_res = PriceVersions::selling_at(&store, &direct, &m, UnixMillis(150)).await;
+        assert_err_code(trait_res, "none");
+        let read_dir = pv_ok(store.candidate_at(&direct, &m, UnixMillis(150)).await)?;
+        assert_eq!(read_dir, want_dir);
         Ok(())
     })
 }

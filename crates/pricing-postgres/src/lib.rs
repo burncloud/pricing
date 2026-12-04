@@ -11,7 +11,7 @@ mod tests;
 
 pub use calc::{selling_prices, CalcError};
 pub use error::{ProposeError, StoreError};
-pub use store::PostgresPriceVersions;
+pub use store::{PostgresPriceVersions, SaleCoefficientVersion, NO_DISCOUNT_VERSION_ID};
 
 /// 迁移记录表名，不带 schema。
 ///
