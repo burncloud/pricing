@@ -9,10 +9,10 @@ use kernel::model::Money;
 /// 售价计算失败。
 ///
 /// `ZeroDenominator` 是售价系数或渠道折扣的分母为 0。`ZeroNumerator` 是售价系数分子为 0。
-/// `BelowCost` 是售价低于进价（渠道售价系数低于渠道折扣）。
 /// `ZeroSellingPrice` 是任一类算出的售价为 0（含官网价任一类为 0）。
 /// `MixedCurrency` 是官网价三类单价的币种不一致。
 /// `Overflow` 是中间 `u128` 乘法溢出或结果超出 `i64` 纳单位上限。
+/// `BelowCost` 是售价低于进价（渠道售价系数低于渠道折扣）。
 #[allow(missing_docs, reason = "变体说明写在枚举文档里")]
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -21,14 +21,14 @@ pub enum CalcError {
     ZeroDenominator,
     #[error("售价系数分子不能为 0")]
     ZeroNumerator,
-    #[error("售价低于进价")]
-    BelowCost,
     #[error("算出的售价不能为 0")]
     ZeroSellingPrice,
     #[error("官网价三类单价的币种不一致")]
     MixedCurrency,
     #[error("售价计算溢出")]
     Overflow,
+    #[error("售价低于进价")]
+    BelowCost,
 }
 
 /// 售价 = 官网 token 单价 × 渠道售价系数；进价 = 官网单价 × 渠道折扣；售价低于进价拒绝。
@@ -137,7 +137,12 @@ mod tests {
             (base, ratio(95, 100), ratio(9, 10), ninety_five),
             (base, ratio(8, 10), ratio(8, 10), eighty),
             (base, ratio(80, 100), ratio(8, 10), eighty),
-            (usd(1, 100, 101), ratio(95, 100), ratio(9, 10), usd(1, 95, 96)),
+            (
+                usd(1, 100, 101),
+                ratio(95, 100),
+                ratio(9, 10),
+                usd(1, 95, 96),
+            ),
             (base, ratio(1, 1), ratio(0, 10), base),
             (max_prices, ratio(1, 1), ratio(1, 1), max_prices),
         ];
@@ -175,7 +180,12 @@ mod tests {
             (zero_out, full, nine_tenths, CalcError::ZeroSellingPrice),
             (mixed_cached, full, nine_tenths, CalcError::MixedCurrency),
             (mixed_output, full, nine_tenths, CalcError::MixedCurrency),
-            (mixed_output, ratio(75, 100), eight_tenths, CalcError::MixedCurrency),
+            (
+                mixed_output,
+                ratio(75, 100),
+                eight_tenths,
+                CalcError::MixedCurrency,
+            ),
             (at_max, ratio(2, 1), full, CalcError::Overflow),
             (u64_max, full, full, CalcError::Overflow),
             (above_max, full, full, CalcError::Overflow),
