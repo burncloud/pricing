@@ -33,6 +33,11 @@ fn guard_reasons(
     (!verdict.is_pass()).then(|| verdict.reasons().to_vec())
 }
 
+pub(crate) enum CandidateDecision {
+    Pass(SellingPriceVersion),
+    Blocked(Vec<BlockReason>),
+}
+
 impl PostgresPriceVersions {
     async fn exact_candidate(
         &self,
@@ -51,6 +56,25 @@ impl PostgresPriceVersions {
         Ok(candidate)
     }
 
+    pub(crate) async fn evaluate_candidate(
+        &self,
+        channel: &ChannelId,
+        model: &ModelId,
+        at: UnixMillis,
+        threshold: ChangeThreshold,
+    ) -> Result<CandidateDecision, PromoteError> {
+        let candidate = self.exact_candidate(channel, model, at).await?;
+        let previous = match self.selling_at(channel, model, at).await {
+            Ok(version) => Some(version.prices),
+            Err(PriceVersionError::Rejected(PriceVersionRejection::NoEffectiveVersion)) => None,
+            Err(error) => return Err(PromoteError::Store(error)),
+        };
+        if let Some(reasons) = guard_reasons(previous, candidate.prices, threshold) {
+            return Ok(CandidateDecision::Blocked(reasons));
+        }
+        Ok(CandidateDecision::Pass(candidate))
+    }
+
     /// 检查 `at` 时刻的候选售价并决定是否转为生效售价。通过则写入 `selling_price_versions` 返回 [`PromoteOutcome::Promoted`]；拦截则不写入、旧价不变并返回 [`PromoteOutcome::Blocked`]。与 [`Self::confirm_candidate`] 不同，本方法按 `threshold` 与旧价（首次上架为 `None`）对比。
     ///
     /// # Errors
@@ -63,19 +87,15 @@ impl PostgresPriceVersions {
         at: UnixMillis,
         threshold: ChangeThreshold,
     ) -> Result<PromoteOutcome, PromoteError> {
-        let candidate = self.exact_candidate(channel, model, at).await?;
-        let previous = match self.selling_at(channel, model, at).await {
-            Ok(version) => Some(version.prices),
-            Err(PriceVersionError::Rejected(PriceVersionRejection::NoEffectiveVersion)) => None,
-            Err(error) => return Err(PromoteError::Store(error)),
-        };
-        if let Some(reasons) = guard_reasons(previous, candidate.prices, threshold) {
-            return Ok(PromoteOutcome::Blocked(reasons));
+        match self.evaluate_candidate(channel, model, at, threshold).await? {
+            CandidateDecision::Blocked(reasons) => Ok(PromoteOutcome::Blocked(reasons)),
+            CandidateDecision::Pass(candidate) => {
+                self.insert_selling(candidate.clone())
+                    .await
+                    .map_err(PromoteError::Store)?;
+                Ok(PromoteOutcome::Promoted(candidate))
+            }
         }
-        self.insert_selling(candidate.clone())
-            .await
-            .map_err(PromoteError::Store)?;
-        Ok(PromoteOutcome::Promoted(candidate))
     }
 
     /// 将人工确认后的候选售价按 `effective_at` 写入 `selling_price_versions`。以 `previous = None` 调 `pricing_guard::evaluate`，价格突变等被 [`Self::promote_candidate`] 拦截的候选可放行，缺价或单价为 0 一律拒绝；不读时钟，不校验时刻先后。

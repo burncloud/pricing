@@ -429,7 +429,50 @@ fn official_versions_follow_time_and_reject_mutation() {
                 .concat(),
             )
             .await,
-            "1,official|2,discount|3,selling|4,selling_candidates|5,channel_sale_coefficients|6,discount_reserved_id|7,pending_confirmations|8,listing_records"
+            concat!(
+                "1,official|2,discount|3,selling|4,selling_candidates|",
+                "5,channel_sale_coefficients|6,discount_reserved_id|",
+                "7,pending_confirmations|8,listing_records|",
+                "9,pending_candidate_unique|10,pending_auto_promotions",
+            )
+        );
+        let idx_def = scalar(
+            store.pool(),
+            concat!(
+                "SELECT indexdef FROM pg_indexes ",
+                "WHERE schemaname = current_schema() ",
+                "AND tablename = 'pending_confirmations' ",
+                "AND indexname = 'pending_confirmations_candidate_key'",
+            ),
+        )
+        .await;
+        assert!(idx_def.contains("UNIQUE INDEX"), "{idx_def}");
+        assert!(idx_def.contains("WHERE (candidate_at IS NOT NULL)"), "{idx_def}");
+        assert_eq!(
+            columns(store.pool(), "pending_auto_promotions").await,
+            "candidate_at,channel,check_id,id,model,pending_id,promoted_at,selling_version_id"
+        );
+        assert_eq!(
+            data_types(store.pool(), "pending_auto_promotions").await,
+            "bigint,text"
+        );
+        let audit_triggers = scalar(
+            store.pool(),
+            concat!(
+                "SELECT DISTINCT trigger_name FROM information_schema.triggers ",
+                "WHERE trigger_schema = current_schema() ",
+                "AND event_object_table = 'pending_auto_promotions' ",
+                "ORDER BY trigger_name",
+            ),
+        )
+        .await;
+        assert_eq!(
+            audit_triggers,
+            concat!(
+                "pending_auto_promotions_reject_delete|",
+                "pending_auto_promotions_reject_truncate|",
+                "pending_auto_promotions_reject_update",
+            )
         );
         assert_eq!(
             columns(store.pool(), "official_price_versions").await,
@@ -3754,6 +3797,341 @@ fn listing_records_are_insert_only() -> TestResult {
             assert!(matches!(err, sqlx::Error::Database(_)));
         }
         assert_eq!(count(store.pool(), "listing_records").await, 1);
+        Ok(())
+    })
+}
+
+async fn insert_raw_pending(
+    pool: &sqlx::PgPool,
+    id: &str,
+    channel: &str,
+    model: &str,
+    candidate_at: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(concat!(
+        "INSERT INTO pending_confirmations ",
+        "(id, channel, model, candidate_at, created_at, reasons) ",
+        "VALUES ($1, $2, $3, $4, 200, 'price_change:input')",
+    ))
+    .bind(id)
+    .bind(channel)
+    .bind(model)
+    .bind(candidate_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+type AuditRow = (String, String, String, i64, String, String, i64);
+
+async fn audit_rows(pool: &sqlx::PgPool) -> Result<Vec<AuditRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT pending_id, channel, model, candidate_at, ",
+        "selling_version_id, check_id, promoted_at ",
+        "FROM pending_auto_promotions ORDER BY id",
+    ))
+    .fetch_all(pool)
+    .await
+}
+
+#[test]
+fn pending_confirmations_unique_index_guards_candidates_only() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let pool = store.pool();
+        insert_raw_pending(pool, "p-1", "qiniu", "gpt-4o-mini", Some(200)).await?;
+        let dup = insert_raw_pending(pool, "p-2", "qiniu", "gpt-4o-mini", Some(200)).await;
+        let Err(sqlx::Error::Database(db)) = dup else {
+            panic!("expected unique violation, got {dup:?}");
+        };
+        assert_eq!(db.code().as_deref(), Some("23505"));
+        assert_eq!(db.constraint(), Some(crate::store::PENDING_CANDIDATE));
+        assert_eq!(crate::store::PENDING_CANDIDATE, "pending_confirmations_candidate_key");
+        insert_raw_pending(pool, "p-null-1", "qiniu", "gpt-4o-mini", None).await?;
+        insert_raw_pending(pool, "p-null-2", "qiniu", "gpt-4o-mini", None).await?;
+        insert_raw_pending(pool, "p-time", "qiniu", "gpt-4o-mini", Some(300)).await?;
+        insert_raw_pending(pool, "p-model", "qiniu", "gpt-4o", Some(200)).await?;
+        insert_raw_pending(pool, "p-chan", "other", "gpt-4o-mini", Some(200)).await?;
+        assert_eq!(count(pool, "pending_confirmations").await, 6);
+        let dup_entry = PendingConfirmation {
+            id: "p-dup-api".into(),
+            channel: ChannelId("qiniu".into()),
+            model: ModelId("gpt-4o-mini".into()),
+            candidate_at: Some(UnixMillis(200)),
+            created_at: UnixMillis(200),
+            reasons: vec!["price_change:input".into()],
+        };
+        assert_err_code(store.insert_pending(&dup_entry).await, "duplicate");
+        let same_id = PendingConfirmation {
+            id: "p-1".into(),
+            candidate_at: Some(UnixMillis(999)),
+            ..dup_entry
+        };
+        assert_err_code(store.insert_pending(&same_id).await, "id");
+        assert_eq!(count(pool, "pending_confirmations").await, 6);
+        Ok(())
+    })
+}
+
+#[test]
+fn migration_0009_precheck_aborts_on_duplicates_and_succeeds_when_clean() -> TestResult {
+    const MIG_0009: &str = include_str!("../migrations/0009_pending_candidate_unique.sql");
+    const DROP_IDX: &str = "DROP INDEX pending_confirmations_candidate_key";
+    const HAS_IDX: &str = concat!(
+        "SELECT indexname FROM pg_indexes ",
+        "WHERE schemaname = current_schema() ",
+        "AND indexname = 'pending_confirmations_candidate_key'",
+    );
+
+    run_pg(async {
+        let dirty = fresh_store().await?;
+        let dpool = dirty.pool();
+        sqlx::query(DROP_IDX).execute(dpool).await?;
+        for (id, model, at) in [
+            ("d-1", "gpt-4o-mini", Some(200)),
+            ("d-2", "gpt-4o-mini", Some(200)),
+            ("d-3", "gpt-4o", Some(300)),
+            ("d-4", "gpt-4o", Some(300)),
+            ("d-null-1", "gpt-4o-mini", None),
+            ("d-null-2", "gpt-4o-mini", None),
+        ] {
+            insert_raw_pending(dpool, id, "qiniu", model, at).await?;
+        }
+        let failed = sqlx::raw_sql(MIG_0009).execute(dpool).await;
+        let Err(sqlx::Error::Database(db)) = failed else {
+            panic!("expected precheck failure, got {failed:?}");
+        };
+        assert_eq!(db.code().as_deref(), Some("P0001"));
+        assert!(db.message().contains("迁移 0009 中止"), "{}", db.message());
+        assert!(db.message().contains("2 组"), "{}", db.message());
+        assert_eq!(count(dpool, "pending_confirmations").await, 6);
+        assert_eq!(scalar(dpool, HAS_IDX).await, "");
+
+        let clean = fresh_store().await?;
+        let cpool = clean.pool();
+        sqlx::query(DROP_IDX).execute(cpool).await?;
+        for (id, at) in [
+            ("c-1", Some(200)),
+            ("c-2", Some(300)),
+            ("c-null-1", None),
+            ("c-null-2", None),
+        ] {
+            insert_raw_pending(cpool, id, "qiniu", "gpt-4o-mini", at).await?;
+        }
+        sqlx::raw_sql(MIG_0009).execute(cpool).await?;
+        assert_eq!(scalar(cpool, HAS_IDX).await, "pending_confirmations_candidate_key");
+        let dup = insert_raw_pending(cpool, "c-dup", "qiniu", "gpt-4o-mini", Some(200)).await;
+        let Err(sqlx::Error::Database(db)) = dup else {
+            panic!("expected rebuilt unique index to reject duplicate, got {dup:?}");
+        };
+        assert_eq!(db.code().as_deref(), Some("23505"));
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_concurrent_blocks_deduplicate_to_one_row_and_alert() -> TestResult {
+    run_pg(async {
+        let (store, _, _) = seed_price_drop().await?;
+        let sink = std::sync::Arc::new(WriteAlertSink::new(Vec::new()));
+        let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
+        let t = ChangeThreshold::default();
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let store = store.clone();
+            let sink = std::sync::Arc::clone(&sink);
+            let input = check(&format!("q-conc-{idx}"), 200, ok_f, mapped, t);
+            handles.push(tokio::spawn(async move {
+                store.review_candidate(&input, sink.as_ref()).await
+            }));
+        }
+        let mut outcomes = Vec::new();
+        for handle in handles {
+            let res = handle.await??;
+            let ReviewOutcome::Queued(entry) = res else {
+                panic!("expected queued, got {res:?}");
+            };
+            outcomes.push(entry);
+        }
+        let winner = outcomes[0].clone();
+        assert!(outcomes.iter().all(|entry| *entry == winner));
+        assert_eq!(count(store.pool(), "pending_confirmations").await, 1);
+        assert_eq!(pv_ok(store.pending_confirmations().await)?, vec![winner]);
+        let sink = std::sync::Arc::try_unwrap(sink).expect("single owner");
+        assert_eq!(alert_text(sink)?.lines().count(), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn pending_conflict_recovery_reads_existing_and_preserves_errors() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let pool = store.pool();
+        insert_raw_pending(pool, "q-sql", "qiniu", "gpt-4o-mini", Some(200)).await?;
+        insert_raw_pending(pool, "q-null", "qiniu", "gpt-4o", None).await?;
+        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
+        let other_m = ModelId("gpt-4o".into());
+        let found = pv_ok(store.pending_by_candidate(&ch, &m, UnixMillis(200)).await)?;
+        let existing = found.expect("existing pending");
+        assert_eq!(existing.id, "q-sql");
+        let other_got = store.pending_by_candidate(&ch, &other_m, UnixMillis(200)).await;
+        assert_eq!(pv_ok(other_got)?, None);
+        let empty_ch = ChannelId(String::new());
+        let nul_m = ModelId("gpt\0x".into());
+        let bad_empty = store.pending_by_candidate(&empty_ch, &m, UnixMillis(200)).await;
+        assert_err_code(bad_empty, "empty");
+        let bad_nul = store.pending_by_candidate(&ch, &nul_m, UnixMillis(200)).await;
+        assert_err_code(bad_nul, "nul");
+        let bad_clock = store.pending_by_candidate(&ch, &m, UnixMillis(u64::MAX)).await;
+        assert_err_code(bad_clock, "clock");
+
+        let sink = WriteAlertSink::new(Vec::new());
+        let dup = PendingConfirmation {
+            id: "q-race".into(),
+            channel: ch.clone(),
+            model: m.clone(),
+            candidate_at: Some(UnixMillis(200)),
+            created_at: UnixMillis(200),
+            reasons: vec!["price_change:input".into()],
+        };
+        assert_err_code(store.insert_pending(&dup).await, "duplicate");
+        let recovered = store.insert_pending_or_existing(dup.clone(), &sink).await?;
+        assert_eq!(recovered, ReviewOutcome::Queued(existing.clone()));
+        assert_eq!(count(pool, "pending_confirmations").await, 2);
+        let same_id = PendingConfirmation {
+            id: "q-sql".into(),
+            candidate_at: Some(UnixMillis(300)),
+            ..dup
+        };
+        let id_err = store.insert_pending_or_existing(same_id, &sink).await;
+        let Err(PromoteError::Store(err)) = id_err else {
+            panic!("expected duplicate id, got {id_err:?}");
+        };
+        assert_eq!(code(&err), "id");
+        assert_eq!(alert_text(sink)?, "");
+
+        let orig = || PriceVersionError::Rejected(PriceVersionRejection::DuplicateEffectiveAt);
+        let u200 = UnixMillis(200);
+        let got = store.pending_after_conflict(&ch, &m, u200, orig()).await?;
+        assert_eq!(got, ReviewOutcome::Queued(existing));
+        let missing = store.pending_after_conflict(&ch, &m, UnixMillis(999), orig()).await;
+        let Err(PromoteError::Store(err)) = missing else {
+            panic!("expected original duplicate error, got {missing:?}");
+        };
+        assert_eq!(code(&err), "duplicate");
+        let query_err = store.pending_after_conflict(&empty_ch, &m, u200, orig()).await;
+        let Err(PromoteError::Store(err)) = query_err else {
+            panic!("expected query error, got {query_err:?}");
+        };
+        assert_eq!(code(&err), "empty");
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_auto_promotes_queued_candidate_with_audit_and_is_idempotent() -> TestResult {
+    run_pg(async {
+        let (store, old, cand) = seed_price_drop().await?;
+        let (ch, m) = (&cand.channel, &cand.model);
+        let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
+        let strict = ChangeThreshold::default();
+        let wide = ChangeThreshold::new(70)?;
+        let sink = WriteAlertSink::new(Vec::new());
+
+        let c_block = check("q-1", 200, ok_f, mapped, strict);
+        let queued = store.review_candidate(&c_block, &sink).await?;
+        assert!(matches!(queued, ReviewOutcome::Queued(_)));
+        assert_eq!(count(store.pool(), "pending_auto_promotions").await, 0);
+
+        for (bad_id, want) in [("", "empty"), ("q-\0x", "nul")] {
+            let bad = check(bad_id, 200, ok_f, mapped, wide);
+            let res = store.review_candidate(&bad, &sink).await;
+            let Err(PromoteError::Store(err)) = res else {
+                panic!("expected {want}, got {res:?}");
+            };
+            assert_eq!(code(&err), want);
+            assert_eq!(selling_row(&store, ch, m, 200).await, old);
+            assert_eq!(count(store.pool(), "selling_price_versions").await, 1);
+            assert_eq!(count(store.pool(), "pending_auto_promotions").await, 0);
+        }
+
+        let c_pass = check("q-2", 200, ok_f, mapped, wide);
+        let promoted = store.review_candidate(&c_pass, &sink).await?;
+        assert_eq!(promoted, ReviewOutcome::Promoted(cand.clone()));
+        assert_eq!(selling_row(&store, ch, m, 200).await, cand);
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 2);
+        assert_eq!(count(store.pool(), "pending_confirmations").await, 1);
+        let want_row = (
+            "q-1".to_owned(),
+            "qiniu".to_owned(),
+            "gpt-4o-mini".to_owned(),
+            200,
+            "c-200".to_owned(),
+            "q-2".to_owned(),
+            200,
+        );
+        assert_eq!(audit_rows(store.pool()).await?, vec![want_row.clone()]);
+        reject_table(store.pool(), "pending_auto_promotions", "1").await;
+
+        for (id, threshold) in [("q-3", wide), ("q-4", strict)] {
+            let retry = check(id, 200, ok_f, mapped, threshold);
+            let again = store.review_candidate(&retry, &sink).await?;
+            assert_eq!(again, ReviewOutcome::Promoted(cand.clone()));
+        }
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 2);
+        assert_eq!(audit_rows(store.pool()).await?, vec![want_row.clone()]);
+
+        let pool = store.pool();
+        let (u200, umax) = (UnixMillis(200), UnixMillis(u64::MAX));
+        let idem = crate::store::record_auto_promotion(pool, "q-1", &cand, "q-direct", u200).await;
+        pv_ok(idem)?;
+        assert_eq!(audit_rows(pool).await?, vec![want_row]);
+        let bad_clk = crate::store::record_auto_promotion(pool, "q-1", &cand, "q-clk", umax).await;
+        assert_err_code(bad_clk, "clock");
+        assert_eq!(alert_text(sink)?.lines().count(), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_skips_audit_without_pending_or_after_manual_confirm() -> TestResult {
+    run_pg(async {
+        let (store, _, cand) = seed_price_drop().await?;
+        let (ok_f, fail_f) = (FetchStatus::Succeeded, FetchStatus::Failed);
+        let mapped = MappingStatus::Mapped;
+        let wide = ChangeThreshold::new(70)?;
+        let sink = WriteAlertSink::new(Vec::new());
+
+        let c_pass = check("q-pass", 200, ok_f, mapped, wide);
+        let r_pass = store.review_candidate(&c_pass, &sink).await?;
+        assert_eq!(r_pass, ReviewOutcome::Promoted(cand));
+        assert_eq!(count(store.pool(), "pending_confirmations").await, 0);
+        assert_eq!(count(store.pool(), "pending_auto_promotions").await, 0);
+
+        let (store_null, _, cand_null) = seed_price_drop().await?;
+        let c_fail = check("q-fail", 200, fail_f, mapped, wide);
+        let r_fail = store_null.review_candidate(&c_fail, &sink).await?;
+        assert!(matches!(r_fail, ReviewOutcome::Queued(_)));
+        let c_after_null = check("q-after-null", 200, ok_f, mapped, wide);
+        let r_after = store_null.review_candidate(&c_after_null, &sink).await?;
+        assert_eq!(r_after, ReviewOutcome::Promoted(cand_null));
+        assert_eq!(count(store_null.pool(), "pending_confirmations").await, 1);
+        assert_eq!(count(store_null.pool(), "pending_auto_promotions").await, 0);
+
+        let (store_manual, _, cand_manual) = seed_price_drop().await?;
+        let (ch, m) = (&cand_manual.channel, &cand_manual.model);
+        let strict = ChangeThreshold::default();
+        let c_block = check("q-m1", 200, ok_f, mapped, strict);
+        let r_block = store_manual.review_candidate(&c_block, &sink).await?;
+        assert!(matches!(r_block, ReviewOutcome::Queued(_)));
+        let u200 = UnixMillis(200);
+        let confirmed = store_manual.confirm_candidate(ch, m, u200, u200).await?;
+        assert_eq!(confirmed, cand_manual);
+        let c_recheck = check("q-m2", 200, ok_f, mapped, wide);
+        let r_recheck = store_manual.review_candidate(&c_recheck, &sink).await?;
+        assert_eq!(r_recheck, ReviewOutcome::Promoted(cand_manual));
+        assert_eq!(count(store_manual.pool(), "pending_auto_promotions").await, 0);
         Ok(())
     })
 }
