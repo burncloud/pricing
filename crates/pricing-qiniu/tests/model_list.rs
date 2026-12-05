@@ -363,7 +363,10 @@ fn source_integrates_with_run_once() -> TestResult {
         let updates = [
             (5_000, added.clone()),
             (6_000, added.replace("unavailable", "available")),
-            (7_000, list_json(&[item("MiniMax-M1", "available")])),
+            (
+                7_000,
+                list_json(&[item_with_max("MiniMax-M1", "available", 80_000)]),
+            ),
             (8_000, list_json(&[])),
         ];
         let mut writes = vec![(QINIU_CHANNEL_KEY, UnixMillis(1_000))];
