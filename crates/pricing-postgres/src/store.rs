@@ -53,6 +53,7 @@ pub(crate) const CANDIDATE_AT: &str = "selling_candidate_versions_effective_key"
 pub(crate) const COEFFICIENT_ID: &str = "channel_sale_coefficient_versions_pkey";
 pub(crate) const COEFFICIENT_AT: &str = "channel_sale_coefficient_versions_effective_key";
 const PENDING_ID: &str = "pending_confirmations_pkey";
+pub(crate) const PENDING_CANDIDATE: &str = "pending_confirmations_candidate_key";
 
 const INSERT_OFFICIAL: &str = concat!(
     "INSERT INTO official_price_versions (id, platform, model, ",
@@ -136,6 +137,17 @@ const SELECT_PENDING_FOR_CHECK: &str = concat!(
     "FROM pending_confirmations WHERE id = $1 OR ",
     "(channel = $2 AND model = $3 AND candidate_at = $4) ",
     "ORDER BY (id = $1) DESC, created_at, id LIMIT 1",
+);
+const SELECT_PENDING_BY_CANDIDATE: &str = concat!(
+    "SELECT id, channel, model, candidate_at, created_at, reasons ",
+    "FROM pending_confirmations ",
+    "WHERE channel = $1 AND model = $2 AND candidate_at = $3",
+);
+const INSERT_PENDING_AUTO_PROMOTION: &str = concat!(
+    "INSERT INTO pending_auto_promotions (pending_id, channel, model, ",
+    "candidate_at, selling_version_id, check_id, promoted_at) ",
+    "VALUES ($1, $2, $3, $4, $5, $6, $7) ",
+    "ON CONFLICT (channel, model, candidate_at) DO NOTHING",
 );
 const INSERT_LISTING: &str = concat!(
     "INSERT INTO listing_records (channel, model, action, reason, ",
@@ -227,6 +239,8 @@ impl PostgresPriceVersions {
     ///
     /// 首次部署或对已有 `discount_versions` 表的库执行迁移 0006（`discount_reserved_id`）前，须先确认 `SELECT id FROM discount_versions WHERE id = 'pricing:no-discount';` 返回空；若已有该行，迁移会因 CHECK 约束失败且不会自动删改存量行，应先停下由运维确认来源后再处置。
     ///
+    /// 对已有 `pending_confirmations` 表的库执行迁移 0009（`pending_candidate_unique`）前，须先确认 `SELECT channel, model, candidate_at, count(*) FROM pending_confirmations WHERE candidate_at IS NOT NULL GROUP BY 1, 2, 3 HAVING count(*) > 1;` 返回空；若已有重复，迁移预检会报错中止且不会自动删改存量行，应先停下由人工决定如何处理后再迁移。
+    ///
     /// # Errors
     ///
     /// 迁移失败时返回 [`StoreError::Migrate`]。
@@ -267,6 +281,16 @@ impl PostgresPriceVersions {
                 8,
                 "listing_records",
                 include_str!("../migrations/0008_listing_records.sql"),
+            ),
+            migration(
+                9,
+                "pending_candidate_unique",
+                include_str!("../migrations/0009_pending_candidate_unique.sql"),
+            ),
+            migration(
+                10,
+                "pending_auto_promotions",
+                include_str!("../migrations/0010_pending_auto_promotions.sql"),
             ),
         ]);
         migrator.dangerous_set_table_name(MIGRATIONS_TABLE);
@@ -404,24 +428,7 @@ impl PostgresPriceVersions {
         &self,
         version: SellingPriceVersion,
     ) -> Result<(), PriceVersionError<StoreError>> {
-        let bound = prepare_selling(&version)?;
-        sqlx::query(INSERT_SELLING)
-            .bind(version.id.0.as_str())
-            .bind(version.channel.0.as_str())
-            .bind(version.model.0.as_str())
-            .bind(bound.prices.code)
-            .bind(bound.prices.input)
-            .bind(bound.prices.code)
-            .bind(bound.prices.cached)
-            .bind(bound.prices.code)
-            .bind(bound.prices.output)
-            .bind(bound.effective_at)
-            .bind(version.official.0.as_str())
-            .bind(version.discount.0.as_str())
-            .execute(&self.pool)
-            .await
-            .map_err(|error| map_insert(error, SELLING_ID, SELLING_AT))?;
-        Ok(())
+        insert_selling_on(&self.pool, &version).await
     }
 
     /// 查询当时生效的售价。
@@ -675,7 +682,7 @@ impl PostgresPriceVersions {
             .bind(reasons.as_str())
             .execute(&self.pool)
             .await
-            .map_err(|error| map_insert(error, PENDING_ID, ""))?;
+            .map_err(|error| map_insert(error, PENDING_ID, PENDING_CANDIDATE))?;
         Ok(())
     }
 
@@ -718,6 +725,37 @@ impl PostgresPriceVersions {
             .map(read_pending)
             .transpose()
             .map_err(PriceVersionError::Storage)
+    }
+
+    pub(crate) async fn pending_by_candidate(
+        &self,
+        channel: &ChannelId,
+        model: &ModelId,
+        candidate_at: UnixMillis,
+    ) -> Result<Option<PendingConfirmation>, PriceVersionError<StoreError>> {
+        pending_by_candidate_on(&self.pool, channel, model, candidate_at).await
+    }
+
+    pub(crate) async fn promote_selling_with_audit(
+        &self,
+        version: SellingPriceVersion,
+        check_id: &str,
+        promoted_at: UnixMillis,
+    ) -> Result<SellingPriceVersion, PriceVersionError<StoreError>> {
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let pending = pending_by_candidate_on(
+            &mut *tx,
+            &version.channel,
+            &version.model,
+            version.effective_at,
+        )
+        .await?;
+        insert_selling_on(&mut *tx, &version).await?;
+        if let Some(entry) = pending {
+            record_auto_promotion(&mut *tx, &entry.id, &version, check_id, promoted_at).await?;
+        }
+        tx.commit().await.map_err(storage)?;
+        Ok(version)
     }
 
     pub(crate) async fn insert_listing(
@@ -1198,6 +1236,91 @@ fn read_pending(row: &sqlx::postgres::PgRow) -> Result<PendingConfirmation, Stor
         created_at: read_clock(i64_cell(row, "created_at")?)?,
         reasons,
     })
+}
+
+async fn insert_selling_on<'e, E>(
+    executor: E,
+    version: &SellingPriceVersion,
+) -> Result<(), PriceVersionError<StoreError>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let bound = prepare_selling(version)?;
+    sqlx::query(INSERT_SELLING)
+        .bind(version.id.0.as_str())
+        .bind(version.channel.0.as_str())
+        .bind(version.model.0.as_str())
+        .bind(bound.prices.code)
+        .bind(bound.prices.input)
+        .bind(bound.prices.code)
+        .bind(bound.prices.cached)
+        .bind(bound.prices.code)
+        .bind(bound.prices.output)
+        .bind(bound.effective_at)
+        .bind(version.official.0.as_str())
+        .bind(version.discount.0.as_str())
+        .execute(executor)
+        .await
+        .map_err(|error| map_insert(error, SELLING_ID, SELLING_AT))?;
+    Ok(())
+}
+
+async fn pending_by_candidate_on<'e, E>(
+    executor: E,
+    channel: &ChannelId,
+    model: &ModelId,
+    candidate_at: UnixMillis,
+) -> Result<Option<PendingConfirmation>, PriceVersionError<StoreError>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    texts(&[&channel.0, &model.0]).map_err(PriceVersionError::Storage)?;
+    let candidate_at = clock(candidate_at).map_err(PriceVersionError::Storage)?;
+    let row = sqlx::query(SELECT_PENDING_BY_CANDIDATE)
+        .bind(channel.0.as_str())
+        .bind(model.0.as_str())
+        .bind(candidate_at)
+        .fetch_optional(executor)
+        .await
+        .map_err(storage)?;
+    row.as_ref()
+        .map(read_pending)
+        .transpose()
+        .map_err(PriceVersionError::Storage)
+}
+
+pub(crate) async fn record_auto_promotion<'e, E>(
+    executor: E,
+    pending_id: &str,
+    version: &SellingPriceVersion,
+    check_id: &str,
+    promoted_at: UnixMillis,
+) -> Result<(), PriceVersionError<StoreError>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    texts(&[
+        pending_id,
+        &version.channel.0,
+        &version.model.0,
+        &version.id.0,
+        check_id,
+    ])
+    .map_err(PriceVersionError::Storage)?;
+    let candidate_at = clock(version.effective_at).map_err(PriceVersionError::Storage)?;
+    let promoted_at = clock(promoted_at).map_err(PriceVersionError::Storage)?;
+    sqlx::query(INSERT_PENDING_AUTO_PROMOTION)
+        .bind(pending_id)
+        .bind(version.channel.0.as_str())
+        .bind(version.model.0.as_str())
+        .bind(candidate_at)
+        .bind(version.id.0.as_str())
+        .bind(check_id)
+        .bind(promoted_at)
+        .execute(executor)
+        .await
+        .map_err(storage)?;
+    Ok(())
 }
 
 fn read_listing(row: &sqlx::postgres::PgRow) -> Result<ListingRecord, StoreError> {

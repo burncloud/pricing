@@ -7,7 +7,8 @@ use billing::model::SellingPriceVersion;
 use kernel::model::{ChannelId, ModelId, UnixMillis};
 use pricing_guard::{BlockReason, ChangeThreshold, FetchStatus, GuardInput, MappingStatus};
 
-use crate::{PostgresPriceVersions, PromoteError, PromoteOutcome, StoreError};
+use crate::promote::CandidateDecision;
+use crate::{PostgresPriceVersions, PromoteError, StoreError};
 
 pub use crate::store::PendingConfirmation;
 
@@ -151,9 +152,10 @@ impl PostgresPriceVersions {
     /// 告警只在待确认记录成功写入数据库之后才调用 `sink.alert`；入队失败时返回错误且不写告警。
     ///
     /// 幂等与去重：
-    /// - 带候选时刻的入队以 `(channel, model, candidate_at)` 去重：若队列里已有同一候选的待确认记录且 `id != check.id`，直接返回该已有记录，不写新记录、不重复调用 `sink.alert`；此去重采用先查后写（单写者假设，没有唯一索引、也没有迁移，不防并发重复）；
-    /// - 去重只针对再次被拦截而入队的检查；已有待确认记录的候选若换了阈值等条件重新检查并通过，会直接转生效，旧记录保留（待确认记录没有「已处理」状态，由后续的确认与驳回任务处理）；
-    /// - `candidate_at` 为 `None` 的入队（抓取失败、映射失败、缺价）不去重；
+    /// - 带候选时刻的入队以 `(channel, model, candidate_at)` 去重，并由数据库部分唯一索引 `pending_confirmations_candidate_key`（`WHERE candidate_at IS NOT NULL`）兜底防并发重复：先查到已有记录且 `id != check.id`，或并发写入触发该唯一索引冲突后按 `(channel, model, candidate_at)` 读回已有记录时，均直接返回该已有记录 [`ReviewOutcome::Queued`]，不写新记录、不重复调用 `sink.alert`；若 `check.id` 已被占用，仍优先返回 `StoreError::DuplicateId`；
+    /// - 已有待确认记录的候选若换了阈值等条件重新检查并通过，会在同一个数据库事务内写入生效售价并向只插入审计表 `pending_auto_promotions` 写入一条审计记录（记录原待确认记录 ID、生效价版本 ID、本次 `check.id` 与复查时刻 `check.at`，按 `(channel, model, candidate_at)` 唯一），原待确认记录保留；写审计失败（例如 `check.id` 为空或含 `NUL`）时整个事务回滚，生效价也不会写入；没有待审记录的候选一次通过时不写审计；
+    /// - 因为生效价与自动生效审计在同一个数据库事务内原子提交，不会出现生效价已写入而审计漏写的中间状态，故已转生效的同一候选再次复查命中幂等分支返回 [`ReviewOutcome::Promoted`] 时不补写审计；这同时保证若候选先经 [`Self::confirm_candidate`] 以 `effective_at == candidate_at` 人工确认后再被调用 `review_candidate`，不会把人工确认误写入自动生效审计表 `pending_auto_promotions`（审计表只记录自动生效路径）；
+    /// - `candidate_at` 为 `None` 的入队（抓取失败、映射失败、缺价）不受唯一索引约束、不去重，也不视为待审候选（同一 `(channel, model)` 后续候选一次通过时不写审计）；
     /// - 同一候选已转为生效售价（当前生效行与该候选逐字段相等），再次检查返回该生效行 [`ReviewOutcome::Promoted`]，不报错、不入队；若生效行不是该候选转出来的（例如同一时刻另有手工生效行，或候选 ID 已被其他生效时刻占用），保留原错误。
     ///
     /// # Errors
@@ -168,13 +170,13 @@ impl PostgresPriceVersions {
             let reasons = blocked_without_candidate(check.fetch, check.mapping, check.threshold);
             return self.enqueue(check, None, &reasons, sink).await;
         }
-        match self
-            .promote_candidate(&check.channel, &check.model, check.at, check.threshold)
+        let candidate = match self
+            .evaluate_candidate(&check.channel, &check.model, check.at, check.threshold)
             .await
         {
-            Ok(PromoteOutcome::Promoted(version)) => Ok(ReviewOutcome::Promoted(version)),
-            Ok(PromoteOutcome::Blocked(reasons)) => {
-                self.enqueue(check, Some(check.at), &reasons, sink).await
+            Ok(CandidateDecision::Pass(candidate)) => candidate,
+            Ok(CandidateDecision::Blocked(reasons)) => {
+                return self.enqueue(check, Some(check.at), &reasons, sink).await;
             }
             Err(PromoteError::Store(PriceVersionError::Rejected(
                 PriceVersionRejection::NoEffectiveVersion,
@@ -184,20 +186,25 @@ impl PostgresPriceVersions {
                     MappingStatus::Mapped,
                     check.threshold,
                 );
-                self.enqueue(check, None, &reasons, sink).await
+                return self.enqueue(check, None, &reasons, sink).await;
             }
-            Err(PromoteError::Store(PriceVersionError::Rejected(
-                PriceVersionRejection::DuplicateEffectiveAt,
-            ))) => {
-                let rej = PriceVersionRejection::DuplicateEffectiveAt;
-                let err = PromoteError::Store(PriceVersionError::Rejected(rej));
-                self.already_promoted(check, err).await
-            }
-            Err(PromoteError::Store(PriceVersionError::Storage(StoreError::DuplicateId))) => {
-                let err = PriceVersionError::Storage(StoreError::DuplicateId);
-                self.already_promoted(check, PromoteError::Store(err)).await
-            }
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
+        };
+        match self
+            .promote_selling_with_audit(candidate, &check.id, check.at)
+            .await
+        {
+            Ok(version) => Ok(ReviewOutcome::Promoted(version)),
+            Err(error) => match error {
+                PriceVersionError::Rejected(PriceVersionRejection::DuplicateEffectiveAt)
+                | PriceVersionError::Storage(StoreError::DuplicateId) => {
+                    self.already_promoted(check, PromoteError::Store(error))
+                        .await
+                }
+                other @ (PriceVersionError::Rejected(_) | PriceVersionError::Storage(_)) => {
+                    Err(PromoteError::Store(other))
+                }
+            },
         }
     }
 
@@ -234,9 +241,12 @@ impl PostgresPriceVersions {
                 .await
                 .map_err(PromoteError::Store)?;
             if let Some(found) = existing {
-                if found.id != check.id {
-                    return Ok(ReviewOutcome::Queued(found));
+                if found.id == check.id {
+                    return Err(PromoteError::Store(PriceVersionError::Storage(
+                        StoreError::DuplicateId,
+                    )));
                 }
+                return Ok(ReviewOutcome::Queued(found));
             }
         }
         let entry = PendingConfirmation {
@@ -247,11 +257,47 @@ impl PostgresPriceVersions {
             created_at: check.at,
             reasons: reasons.iter().map(BlockReason::code).collect(),
         };
-        self.insert_pending(&entry)
+        self.insert_pending_or_existing(entry, sink).await
+    }
+
+    pub(crate) async fn insert_pending_or_existing(
+        &self,
+        entry: PendingConfirmation,
+        sink: &impl AlertSink,
+    ) -> Result<ReviewOutcome, PromoteError> {
+        match self.insert_pending(&entry).await {
+            Ok(()) => {
+                sink.alert(&entry);
+                Ok(ReviewOutcome::Queued(entry))
+            }
+            Err(error) => match (&error, entry.candidate_at) {
+                (
+                    PriceVersionError::Rejected(PriceVersionRejection::DuplicateEffectiveAt),
+                    Some(at),
+                ) => {
+                    let (channel, model) = (&entry.channel, &entry.model);
+                    self.pending_after_conflict(channel, model, at, error).await
+                }
+                _ => Err(PromoteError::Store(error)),
+            },
+        }
+    }
+
+    pub(crate) async fn pending_after_conflict(
+        &self,
+        channel: &ChannelId,
+        model: &ModelId,
+        candidate_at: UnixMillis,
+        original: PriceVersionError<StoreError>,
+    ) -> Result<ReviewOutcome, PromoteError> {
+        match self
+            .pending_by_candidate(channel, model, candidate_at)
             .await
-            .map_err(PromoteError::Store)?;
-        sink.alert(&entry);
-        Ok(ReviewOutcome::Queued(entry))
+        {
+            Ok(Some(existing)) => Ok(ReviewOutcome::Queued(existing)),
+            Ok(None) => Err(PromoteError::Store(original)),
+            Err(error) => Err(PromoteError::Store(error)),
+        }
     }
 }
 
