@@ -2222,12 +2222,12 @@ fn review_candidate_queues_a_price_change_and_alerts() -> TestResult {
 fn review_candidate_queues_fetch_and_mapping_failures_and_keeps_the_old_price() -> TestResult {
     run_pg(async {
         let (store, old, cand) = seed_price_drop().await?;
-        let (ch, m, t) = (&cand.channel, &cand.model, ChangeThreshold::default());
+        let (ch, m, t) = (&cand.channel, &cand.model, ChangeThreshold::new(70)?);
         let (ok_f, fail_f) = (FetchStatus::Succeeded, FetchStatus::Failed);
         let (mapped, unmapped) = (MappingStatus::Mapped, MappingStatus::Failed);
         let sink = WriteAlertSink::new(Vec::new());
-        let c_fetch = check("q-2", 300, fail_f, mapped, t);
-        let c_map = check("q-3", 400, ok_f, unmapped, t);
+        let c_fetch = check("q-2", 200, fail_f, mapped, t);
+        let c_map = check("q-3", 200, ok_f, unmapped, t);
         let got_fetch = store.review_candidate(&c_fetch, &sink).await?;
         let got_map = store.review_candidate(&c_map, &sink).await?;
         let want_fetch = PendingConfirmation {
@@ -2235,7 +2235,7 @@ fn review_candidate_queues_fetch_and_mapping_failures_and_keeps_the_old_price() 
             channel: ChannelId("qiniu".into()),
             model: ModelId("gpt-4o-mini".into()),
             candidate_at: None,
-            created_at: UnixMillis(300),
+            created_at: UnixMillis(200),
             reasons: vec!["fetch_failed".into()],
         };
         let want_map = PendingConfirmation {
@@ -2243,20 +2243,20 @@ fn review_candidate_queues_fetch_and_mapping_failures_and_keeps_the_old_price() 
             channel: ChannelId("qiniu".into()),
             model: ModelId("gpt-4o-mini".into()),
             candidate_at: None,
-            created_at: UnixMillis(400),
+            created_at: UnixMillis(200),
             reasons: vec!["mapping_failed".into(), "missing_price".into()],
         };
         assert_eq!(got_fetch, ReviewOutcome::Queued(want_fetch.clone()));
         assert_eq!(got_map, ReviewOutcome::Queued(want_map.clone()));
-        assert_eq!(selling_row(&store, ch, m, 400).await, old);
+        assert_eq!(selling_row(&store, ch, m, 200).await, old);
         assert_eq!(count(store.pool(), "selling_price_versions").await, 1);
         let list = pv_ok(store.pending_confirmations().await)?;
         assert_eq!(list, vec![want_fetch, want_map]);
         let want_log = concat!(
             "event=\"price_confirmation_pending\" id=\"q-2\" channel=\"qiniu\" ",
-            "model=\"gpt-4o-mini\" at=300 candidate_at=none reasons=\"fetch_failed\"\n",
+            "model=\"gpt-4o-mini\" at=200 candidate_at=none reasons=\"fetch_failed\"\n",
             "event=\"price_confirmation_pending\" id=\"q-3\" channel=\"qiniu\" ",
-            "model=\"gpt-4o-mini\" at=400 candidate_at=none ",
+            "model=\"gpt-4o-mini\" at=200 candidate_at=none ",
             "reasons=\"mapping_failed,missing_price\"\n",
         );
         assert_eq!(alert_text(sink)?, want_log);

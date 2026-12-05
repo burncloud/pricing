@@ -489,7 +489,10 @@ fn block_reason_codes_are_stable() {
         (zp(inp), "zero_price:input"),
         (zp(cad), "zero_price:cached_input"),
         (zp(out), "zero_price:output"),
-        (cm(inp, Currency::Cny, Currency::Usd), "currency_mismatch:input"),
+        (
+            cm(inp, Currency::Cny, Currency::Usd),
+            "currency_mismatch:input",
+        ),
         (zprev(cad, 50), "zero_previous_price:cached_input"),
         (chg(out, 100, 200, t50), "price_change:output"),
         (overflow, "price_change_overflow:input"),
