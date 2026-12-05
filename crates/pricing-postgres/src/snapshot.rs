@@ -1,0 +1,128 @@
+use billing::errors::{PriceVersionError, PriceVersionRejection};
+use billing::model::{ModelUsage, SellingPriceVersion};
+use billing::ports::Pricing;
+use kernel::model::{ChannelId, Currency, ModelId, Money, UnixMillis};
+use pricing_guard::PriceKind;
+
+use crate::{PostgresPriceVersions, StoreError};
+
+const TOKENS_PER_PRICE_UNIT: u128 = 1_000_000;
+
+/// 冻结快照失败。
+///
+/// `NoPrice` 是请求时刻没有生效售价（含只有候选、还没转生效的情形）。`ZeroPrice` 是某类单价为 0。`NotUsd` 是某类单价的币种不是 USD。`CachedAboveInput` 是缓存输入单价高于输入单价。`Store` 是读取生效售价时存储层失败或拒绝（键为空、含 NUL 等）。任何失败都不用部分价格继续。
+#[allow(missing_docs, reason = "变体说明写在枚举文档里")]
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotError {
+    #[error("请求时刻没有生效售价")]
+    NoPrice,
+    #[error("单价为 0：{0:?}")]
+    ZeroPrice(PriceKind),
+    #[error("币种不是 USD：{0:?}")]
+    NotUsd(PriceKind),
+    #[error("缓存输入单价高于输入单价")]
+    CachedAboveInput,
+    #[error("读取生效售价失败：{0:?}")]
+    Store(PriceVersionError<StoreError>),
+}
+
+/// 用快照计价失败。
+///
+/// `ModelMismatch` 是用量的模型和快照的模型不同（精确比较，区分大小写，不回退到其他模型或渠道）。`Overflow` 是金额溢出。
+#[allow(missing_docs, reason = "变体说明写在枚举文档里")]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SnapshotPriceError {
+    #[error("用量的模型和快照的模型不同")]
+    ModelMismatch,
+    #[error("金额溢出")]
+    Overflow,
+}
+
+/// 一次请求冻结下来的渠道售价：持有请求时刻生效的那一条售价版本，之后新增、改价或转生效都不影响它。冻结额与结算用同一个快照计价，就是同一个价格版本；`version()` 给出这个版本，供账单字段（T-0012-5-2）记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SellingSnapshot {
+    version: SellingPriceVersion,
+}
+
+impl SellingSnapshot {
+    /// 校验并冻结一条售价版本。按输入、缓存输入、输出的顺序，每一类先查币种再查是否为 0（币种不是 USD 返回 `NotUsd(类别)`，单价为 0 返回 `ZeroPrice(类别)`），三类都通过后，缓存输入单价高于输入单价返回 `CachedAboveInput`（相等放行）。
+    ///
+    /// # Errors
+    ///
+    /// 按输入、缓存输入、输出的顺序，某类单价币种不是 USD 返回 [`SnapshotError::NotUsd`]，单价为 0 返回 [`SnapshotError::ZeroPrice`]；三类都通过后，缓存输入单价高于输入单价返回 [`SnapshotError::CachedAboveInput`]。
+    pub fn new(version: SellingPriceVersion) -> Result<Self, SnapshotError> {
+        let p = version.prices;
+        for (kind, money) in [
+            (PriceKind::Input, p.input),
+            (PriceKind::CachedInput, p.cached_input),
+            (PriceKind::Output, p.output),
+        ] {
+            if money.currency != Currency::Usd {
+                return Err(SnapshotError::NotUsd(kind));
+            }
+            if money.minor_units == 0 {
+                return Err(SnapshotError::ZeroPrice(kind));
+            }
+        }
+        if p.cached_input.minor_units > p.input.minor_units {
+            return Err(SnapshotError::CachedAboveInput);
+        }
+        Ok(Self { version })
+    }
+
+    /// 冻结的那一条售价版本。
+    #[must_use]
+    pub const fn version(&self) -> &SellingPriceVersion {
+        &self.version
+    }
+}
+
+impl Pricing for SellingSnapshot {
+    type Usage = ModelUsage;
+    type Error = SnapshotPriceError;
+
+    fn price(&self, usage: &ModelUsage) -> Result<Money, SnapshotPriceError> {
+        if usage.model != self.version.model {
+            return Err(SnapshotPriceError::ModelMismatch);
+        }
+        let p = self.version.prices;
+        let t = usage.tokens;
+        let input = u128::from(t.input_tokens) * u128::from(p.input.minor_units);
+        let cached = u128::from(t.cached_input_tokens) * u128::from(p.cached_input.minor_units);
+        let output = u128::from(t.output_tokens) * u128::from(p.output.minor_units);
+        let total = input
+            .checked_add(cached)
+            .and_then(|sum| sum.checked_add(output))
+            .ok_or(SnapshotPriceError::Overflow)?;
+        let units = u64::try_from(total.div_ceil(TOKENS_PER_PRICE_UNIT))
+            .map_err(|_| SnapshotPriceError::Overflow)?;
+        Ok(Money {
+            currency: Currency::Usd,
+            minor_units: units,
+        })
+    }
+}
+
+impl PostgresPriceVersions {
+    /// 取 `at` 时刻（含）生效的（渠道，模型）售价并冻结成快照。只读 `selling_price_versions`（经 `selling_at`），不读候选，所以没通过检查、还在待确认的新价不会被取到；之后再写入的新版本不影响已返回的快照。不读时钟，`at` 由调用方给（一个请求取一次，冻结与结算都用这个快照）。
+    ///
+    /// # Errors
+    ///
+    /// 没有当时生效售价返回 [`SnapshotError::NoPrice`]；币种不是 USD、单价为 0 或缓存输入单价高于输入单价的错误见 [`SellingSnapshot::new`]；键为空、数据损坏或数据库失败等存储层错误返回 [`SnapshotError::Store`]。
+    pub async fn selling_snapshot(
+        &self,
+        channel: &ChannelId,
+        model: &ModelId,
+        at: UnixMillis,
+    ) -> Result<SellingSnapshot, SnapshotError> {
+        match self.selling_at(channel, model, at).await {
+            Ok(version) => SellingSnapshot::new(version),
+            Err(PriceVersionError::Rejected(PriceVersionRejection::NoEffectiveVersion)) => {
+                Err(SnapshotError::NoPrice)
+            }
+            Err(error) => Err(SnapshotError::Store(error)),
+        }
+    }
+}
