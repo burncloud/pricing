@@ -3359,6 +3359,11 @@ fn plan_listing_rejects_duplicate_models_and_candidates_outside_offered() -> Tes
         let wrong_case = [c4k("GPT-A")];
         let got_case = store.plan_listing(&ch, &off, &wrong_case, u200).await;
         assert!(matches!(got_case, Err(PlanError::Input)));
+        let official_only = [cand("vendor/gpt-a", "gpt-a", 4096)];
+        let got_off = store.plan_listing(&ch, &off, &official_only, u200).await;
+        assert!(matches!(got_off, Err(PlanError::Input)));
+        let off_before = store.plan_listing(&ech, &off, &official_only, u200).await;
+        assert!(matches!(off_before, Err(PlanError::Input)));
         let dup = [c4k("gpt-a"), cand("gpt-a", "gpt-a", 8192)];
         let got_dup = store.plan_listing(&ch, &off, &dup, u200).await;
         assert!(matches!(got_dup, Err(PlanError::Input)));
