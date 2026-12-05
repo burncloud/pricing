@@ -9,6 +9,7 @@
 //! - 首次抓取无旧价（`previous` 为 `None`）时跳过旧价对比，但仍检查映射失败、缺少新价与零价；
 //! - 新价为 0 时报告 [`BlockReason::ZeroPrice`]，且不再对同一单价类别重复报告
 //!   [`BlockReason::PriceChange`] 或 [`BlockReason::ZeroPreviousPrice`]；
+//! - 缓存输入单价为 0 表示官网没有缓存价（按输入价计费，T-0068），不算零价；仅当旧价的缓存输入单价大于 0、新价变成 0（缓存价消失）时才报告 [`BlockReason::ZeroPrice`]；
 //! - 旧价为 0 而新价非 0 时报告 [`BlockReason::ZeroPreviousPrice`]；
 //! - 同类新旧单价币种不一致时报告 [`BlockReason::CurrencyMismatch`]；
 //! - 变动幅度使用 `u128` 精确整数计算：`|新价 - 旧价| × 100 >= 旧价 × 阈值` 触发
@@ -187,7 +188,7 @@ impl GuardInput {
 /// - `FetchFailed`：抓取失败；短路后不再判定其余规则。
 /// - `MappingFailed`：模型或价格条目映射失败。
 /// - `MissingPrice`：抓取成功但缺少新价。
-/// - `ZeroPrice { kind }`：新价中 `kind` 类别的单价为 0 纳单位。
+/// - `ZeroPrice { kind }`：新价中 `kind` 类别的单价为 0 纳单位。缓存输入（`CachedInput`）为 0 表示没有缓存价，不报告；除非旧价的缓存输入单价大于 0（缓存价消失）。
 /// - `CurrencyMismatch { kind, previous, current }`：`kind` 类别的新旧单价币种不一致（`previous` 为旧价币种，`current` 为新价币种），无法直接比较变动幅度。
 /// - `ZeroPreviousPrice { kind, current }`：`kind` 类别旧价为 0 纳单位而新价 `current`（严格大于 0）非 0，无法以旧价为分母计算变动幅度。
 /// - `PriceChange { kind, previous, current, threshold }`：`kind` 类别新旧单价（`previous`、`current` 均严格大于 0 纳单位）相对变动幅度达到或超过 `threshold`（`|新价 - 旧价| × 100 >= 旧价 × 阈值`）。
@@ -308,7 +309,7 @@ pub fn evaluate(input: &GuardInput) -> Verdict {
     };
 
     for kind in PriceKind::ALL {
-        if kind.extract(current).minor_units == 0 {
+        if kind.extract(current).minor_units == 0 && !is_missing_cached(kind, input.previous) {
             reasons.push(BlockReason::ZeroPrice { kind });
         }
     }
@@ -331,6 +332,10 @@ pub fn evaluate(input: &GuardInput) -> Verdict {
     } else {
         Verdict::Block(reasons)
     }
+}
+
+fn is_missing_cached(kind: PriceKind, previous: Option<TokenPrices>) -> bool {
+    kind == PriceKind::CachedInput && previous.is_none_or(|p| p.cached_input.minor_units == 0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

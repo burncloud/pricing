@@ -301,7 +301,24 @@ fn table_zero_prices_zero_previous_currency_and_order() {
         block(
             "zero_prices_on_first_fetch_ordered",
             ok_in(None, Some(usd(0, 0, 0)), m, t50),
-            [zp(inp), zp(cad), zp(out)],
+            [zp(inp), zp(out)],
+        ),
+        pass(
+            "no_cache_price_on_first_fetch_passes",
+            None,
+            Some(usd(100, 0, 300)),
+            t50,
+        ),
+        pass(
+            "no_cache_price_unchanged_passes",
+            Some(usd(100, 0, 300)),
+            Some(usd(100, 0, 300)),
+            t50,
+        ),
+        block(
+            "cache_price_appearing_needs_confirmation",
+            ok_in(Some(usd(100, 0, 300)), Some(usd(100, 200, 300)), m, t50),
+            [zprev(cad, 200)],
         ),
         block(
             "zero_to_zero_only_zero_price",

@@ -101,7 +101,7 @@ impl PostgresPriceVersions {
         }
     }
 
-    /// 将人工确认后的候选售价按 `effective_at` 写入 `selling_price_versions`。以 `previous = None` 调 `pricing_guard::evaluate`，价格突变等被 [`Self::promote_candidate`] 拦截的候选可放行，缺价或单价为 0 一律拒绝；不读时钟，不校验时刻先后。
+    /// 将人工确认后的候选售价按 `effective_at` 写入 `selling_price_versions`。以 `previous = None` 调 `pricing_guard::evaluate`，价格突变等被 [`Self::promote_candidate`] 拦截的候选可放行，缺价或输入、输出单价为 0 一律拒绝（缓存输入单价为 0 表示没有缓存价，放行）；不读时钟，不校验时刻先后。
     ///
     /// # Errors
     ///

@@ -10,7 +10,7 @@ const TOKENS_PER_PRICE_UNIT: u128 = 1_000_000;
 
 /// 冻结快照失败。
 ///
-/// `NoPrice` 是请求时刻没有生效售价（含只有候选、还没转生效的情形）。`ZeroPrice` 是某类单价为 0。`NotUsd` 是某类单价的币种不是 USD。`CachedAboveInput` 是缓存输入单价高于输入单价。`Store` 是读取生效售价时存储层失败：渠道或模型为空而另一个有效（即使请求时刻大于 `i64::MAX` 也一样）是 `Empty`，另有数据损坏或数据库失败；含 `NUL` 的键、两个键都无效、两个键都有效时请求时刻大于 `i64::MAX` 都不是 `Store`，而是 `NoPrice`。任何失败都不用部分价格继续。
+/// `NoPrice` 是请求时刻没有生效售价（含只有候选、还没转生效的情形）。`ZeroPrice` 是输入或输出单价为 0（缓存输入单价为 0 表示没有缓存价，按输入价计费，不报错）。`NotUsd` 是某类单价的币种不是 USD。`CachedAboveInput` 是缓存输入单价高于输入单价。`Store` 是读取生效售价时存储层失败：渠道或模型为空而另一个有效（即使请求时刻大于 `i64::MAX` 也一样）是 `Empty`，另有数据损坏或数据库失败；含 `NUL` 的键、两个键都无效、两个键都有效时请求时刻大于 `i64::MAX` 都不是 `Store`，而是 `NoPrice`。任何失败都不用部分价格继续。
 #[allow(missing_docs, reason = "变体说明写在枚举文档里")]
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
@@ -47,11 +47,11 @@ pub struct SellingSnapshot {
 }
 
 impl SellingSnapshot {
-    /// 校验并冻结一条售价版本。按输入、缓存输入、输出的顺序，每一类先查币种再查是否为 0（币种不是 USD 返回 `NotUsd(类别)`，单价为 0 返回 `ZeroPrice(类别)`），三类都通过后，缓存输入单价高于输入单价返回 `CachedAboveInput`（相等放行）。
+    /// 校验并冻结一条售价版本。按输入、缓存输入、输出的顺序，每一类先查币种再查是否为 0（币种不是 USD 返回 `NotUsd(类别)`，输入或输出单价为 0 返回 `ZeroPrice(类别)`；缓存输入单价为 0 表示没有缓存价，放行并在计价时按输入价），三类都通过后，缓存输入单价高于输入单价返回 `CachedAboveInput`（相等放行）。
     ///
     /// # Errors
     ///
-    /// 按输入、缓存输入、输出的顺序，某类单价币种不是 USD 返回 [`SnapshotError::NotUsd`]，单价为 0 返回 [`SnapshotError::ZeroPrice`]；三类都通过后，缓存输入单价高于输入单价返回 [`SnapshotError::CachedAboveInput`]。
+    /// 按输入、缓存输入、输出的顺序，某类单价币种不是 USD 返回 [`SnapshotError::NotUsd`]，输入或输出单价为 0 返回 [`SnapshotError::ZeroPrice`]（缓存输入单价为 0 不报错）；三类都通过后，缓存输入单价高于输入单价返回 [`SnapshotError::CachedAboveInput`]。
     pub fn new(version: SellingPriceVersion) -> Result<Self, SnapshotError> {
         let p = version.prices;
         for (kind, money) in [
@@ -62,7 +62,7 @@ impl SellingSnapshot {
             if money.currency != Currency::Usd {
                 return Err(SnapshotError::NotUsd(kind));
             }
-            if money.minor_units == 0 {
+            if money.minor_units == 0 && kind != PriceKind::CachedInput {
                 return Err(SnapshotError::ZeroPrice(kind));
             }
         }
@@ -90,7 +90,11 @@ impl Pricing for SellingSnapshot {
         let p = self.version.prices;
         let t = usage.tokens;
         let input = u128::from(t.input_tokens) * u128::from(p.input.minor_units);
-        let cached = u128::from(t.cached_input_tokens) * u128::from(p.cached_input.minor_units);
+        let cached_rate = match p.cached_input.minor_units {
+            0 => p.input.minor_units,
+            rate => rate,
+        };
+        let cached = u128::from(t.cached_input_tokens) * u128::from(cached_rate);
         let output = u128::from(t.output_tokens) * u128::from(p.output.minor_units);
         let total = input
             .checked_add(cached)
@@ -116,7 +120,7 @@ impl PostgresPriceVersions {
     /// 只有一个键含 `NUL` 而另一个有效、两个键都为空或含 `NUL`，
     /// 或两个键都有效时请求时刻大于 `i64::MAX`，返回 [`SnapshotError::NoPrice`]。
     /// 没有当时生效售价也返回 [`SnapshotError::NoPrice`]。
-    /// 币种不是 USD、单价为 0 或缓存输入单价高于输入单价的错误见 [`SellingSnapshot::new`]。
+    /// 币种不是 USD、输入或输出单价为 0 或缓存输入单价高于输入单价的错误见 [`SellingSnapshot::new`]。
     /// 数据损坏或数据库失败等存储层错误返回 [`SnapshotError::Store`]。
     pub async fn selling_snapshot(
         &self,

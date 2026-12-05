@@ -145,7 +145,7 @@ impl OpenAiTokenPrices {
             long_context,
         }
     }
-    /// 无损转换为 `billing::model::TokenPrices`，`cached_input` 为 `None` 时按约定写入 0 纳单位。
+    /// 无损转换为 `billing::model::TokenPrices`，`cached_input` 为 `None` 时按约定写入 0 纳单位，表示没有缓存价，下游按输入价计费（T-0068）。
     ///
     /// # Errors
     ///
