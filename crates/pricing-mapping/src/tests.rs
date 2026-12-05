@@ -1,9 +1,9 @@
 use kernel::model::{ChannelId, ModelId, PlatformId};
 
 use crate::{
-    ChannelModelName, ChannelModelNameError, MapRule, MappedEntry, MappingBatch, MappingOutcome,
-    MappingRule, MappingRules, MappingTable, OfficialModel, OfficialModels, RulesError,
-    UnmappedReason,
+    AmbiguousCandidates, ChannelModelName, ChannelModelNameError, MapRule, MappedEntry,
+    MappingBatch, MappingOutcome, MappingRule, MappingRules, MappingTable, OfficialModel,
+    OfficialModels, RulesError, UnmappedEntry, UnmappedReason,
 };
 
 fn ch(id: &str) -> ChannelId {
@@ -41,7 +41,11 @@ fn unknown(channel: &str, model: &str, platform: &str, target: &str) -> MappingO
     fail(channel, model, reason)
 }
 fn ambig(channel: &str, model: &str, candidates: Vec<OfficialModel>) -> MappingOutcome {
+    let candidates = AmbiguousCandidates::new(candidates).expect("two");
     fail(channel, model, UnmappedReason::Ambiguous { candidates })
+}
+fn unmapped_entry(channel: &str, model: &str, reason: UnmappedReason) -> UnmappedEntry {
+    UnmappedEntry::new(ch(channel), cm(model), reason)
 }
 fn run_cases(table: &MappingTable, cases: &[(&str, &str, MappingOutcome)]) {
     for (channel, input, expected) in cases {
@@ -137,6 +141,7 @@ fn table_ambiguous_unknown_and_empty_officials() {
         rule("qiniu", "gpt-4o", "anthropic", "claude"),
         rule("qiniu", "shared", "anthropic", "claude"),
         rule("other", "gpt-4o", "openai", "none"),
+        rule("alt", "shared", "openai", "none"),
     ]);
     let table = MappingTable::new(officials, rules);
     let cases = [
@@ -149,6 +154,11 @@ fn table_ambiguous_unknown_and_empty_officials() {
             "other",
             "gpt-4o",
             unknown("other", "gpt-4o", "openai", "none"),
+        ),
+        (
+            "alt",
+            "shared",
+            unknown("alt", "shared", "openai", "none"),
         ),
         (
             "qiniu",
@@ -192,10 +202,39 @@ fn map_all_preserves_order_and_duplicates() {
     let names = raw.map(cm);
     let m1 = MappedEntry::new(cm("gpt-4o"), gpt4o.clone(), MapRule::Identical);
     let m2 = MappedEntry::new(cm("openai/gpt-4o"), gpt4o, MapRule::Explicit);
-    let no_match = miss("qiniu", "no");
-    let bad_rule = unknown("qiniu", "ghost", "openai", "none");
+    let no_match = unmapped_entry("qiniu", "no", UnmappedReason::NoExactMatch);
+    let official = off("openai", "none");
+    let bad_reason = UnmappedReason::OfficialModelUnknown { official };
+    let bad_rule = unmapped_entry("qiniu", "ghost", bad_reason);
     let mapped = vec![m1.clone(), m2, m1];
     let unmapped = vec![no_match.clone(), no_match, bad_rule];
     let batch = table.map_all(&ch("qiniu"), &names);
     assert_eq!(batch, MappingBatch::new(mapped, unmapped));
+}
+
+#[test]
+fn ambiguous_candidates_requires_two_distinct_and_normalizes() {
+    let g4o = off("openai", "gpt-4o");
+    let g4 = off("openai", "gpt-4");
+    let cl = off("anthropic", "claude");
+    assert_eq!(AmbiguousCandidates::new([]), None);
+    assert_eq!(AmbiguousCandidates::new([g4o.clone()]), None);
+    assert_eq!(AmbiguousCandidates::new([g4o.clone(), g4o.clone()]), None);
+    let two = [g4o.clone(), g4.clone()];
+    let pair = AmbiguousCandidates::new(two).expect("two");
+    assert_eq!(pair.as_slice(), &[g4.clone(), g4o.clone()]);
+    let raw = [g4o.clone(), cl.clone(), g4o.clone(), g4.clone()];
+    let normalized = AmbiguousCandidates::new(raw).expect("three");
+    assert_eq!(normalized.as_slice(), &[cl, g4, g4o]);
+}
+
+#[test]
+fn unmapped_entry_converts_into_unmapped_outcome() {
+    let two = [off("openai", "gpt-4o"), off("anthropic", "claude")];
+    let candidates = AmbiguousCandidates::new(two).expect("two");
+    let reason = UnmappedReason::Ambiguous { candidates };
+    let entry = unmapped_entry("qiniu", "gpt-4o", reason.clone());
+    let outcome = MappingOutcome::from(entry);
+    assert_eq!(outcome, fail("qiniu", "gpt-4o", reason));
+    assert!(!outcome.is_mapped());
 }

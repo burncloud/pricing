@@ -5,8 +5,8 @@ use kernel::model::ChannelId;
 
 use crate::names::sort_and_dedup_officials;
 use crate::{
-    ChannelModelName, MapRule, MappedEntry, MappingBatch, MappingOutcome, OfficialModel,
-    UnmappedReason,
+    AmbiguousCandidates, ChannelModelName, MapRule, MappedEntry, MappingBatch, MappingOutcome,
+    OfficialModel, UnmappedEntry, UnmappedReason,
 };
 
 /// 已知官网模型集合，去重后按 `(platform, model)` 字符串字典序存储。
@@ -152,7 +152,6 @@ impl MappingTable {
             return unmapped(channel, channel_model, reason);
         }
         candidates.push(target.clone());
-        sort_and_dedup_officials(&mut candidates);
         resolve_candidates(channel, channel_model, candidates, MapRule::Explicit)
     }
 
@@ -166,8 +165,8 @@ impl MappingTable {
                 MappingOutcome::Mapped { official, rule } => {
                     mapped.push(MappedEntry::new(name.clone(), official, rule));
                 }
-                outcome @ MappingOutcome::Unmapped { .. } => {
-                    unmapped.push(outcome);
+                MappingOutcome::Unmapped { channel, channel_model, reason } => {
+                    unmapped.push(UnmappedEntry::new(channel, channel_model, reason));
                 }
             }
         }
@@ -193,15 +192,12 @@ fn resolve_candidates(
     candidates: Vec<OfficialModel>,
     rule: MapRule,
 ) -> MappingOutcome {
-    let mut iter = candidates.into_iter();
-    let Some(official) = iter.next() else {
-        return unmapped(channel, channel_model, UnmappedReason::NoExactMatch);
-    };
-    let Some(second) = iter.next() else {
-        return MappingOutcome::Mapped { official, rule };
-    };
-    let mut all = vec![official, second];
-    all.extend(iter);
-    let reason = UnmappedReason::Ambiguous { candidates: all };
-    unmapped(channel, channel_model, reason)
+    if let Some(candidates) = AmbiguousCandidates::new(candidates.iter().cloned()) {
+        let reason = UnmappedReason::Ambiguous { candidates };
+        return unmapped(channel, channel_model, reason);
+    }
+    match candidates.into_iter().next() {
+        Some(official) => MappingOutcome::Mapped { official, rule },
+        None => unmapped(channel, channel_model, UnmappedReason::NoExactMatch),
+    }
 }
