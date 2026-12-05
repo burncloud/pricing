@@ -1,10 +1,11 @@
-//! 七牛云模型清单适配离线集成测试。
+//! 七牛云模型清单适配集成测试（离线用例与 `#[ignore]` 线上冒烟）。
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::error::Error;
 use std::future::{ready, Future};
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use kernel::model::{ChannelId, ModelId, PlatformId, UnixMillis};
@@ -535,5 +536,50 @@ fn classify_output_limits_splits_known_missing_and_unmapped() -> TestResult {
         empty_batch,
         OutputLimitBatch::new(Vec::new(), Vec::new(), Vec::new())
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "七牛公开模型清单线上冒烟"]
+fn live_qiniu_model_list_maps_and_classifies() -> TestResult {
+    let url = pricing_qiniu::QINIU_MODELS_URL;
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsS", "--max-time", "30", url]);
+    let output = cmd.output()?;
+    if !output.status.success() {
+        let code = output.status.code();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let msg = format!("curl {url} failed ({code:?}): {detail}");
+        return Err(msg.into());
+    }
+    let body = String::from_utf8(output.stdout)?;
+    let list = parse_qiniu_model_list(&body)?;
+    assert!(!list.is_empty());
+
+    let ch = ChannelId(QINIU_CHANNEL_ID.to_owned());
+    let mm = official("minimax", "MiniMax-M1");
+    let qm = official("qwen", "qwen-max-2025-01-25");
+    let qv = official("qwen", "qwen3-vl-30b");
+    let officials = OfficialModels::new([mm, qm, qv.clone()]);
+    let rule = MappingRule::new(ch, cm("qwen3-vl-30b-a3b-thinking")?, qv);
+    let rules = MappingRules::new([rule])?;
+    let table = MappingTable::new(officials, rules);
+
+    let mapped_batch = map_offered_models(&table, &list);
+    let total = list.len();
+    let offered = list.offered_ids().len();
+    let mapped = mapped_batch.mapped.len();
+    let unmapped = mapped_batch.unmapped.len();
+    assert_eq!(mapped + unmapped, offered);
+
+    let classified = classify_output_limits(&table, &list);
+    let with_limit = classified.with_limit.len();
+    let missing = classified.missing_max_output.len();
+    assert_eq!(with_limit + missing, mapped);
+    assert_eq!(classified.unmapped.len(), unmapped);
+    println!("smoke total={total} offered={offered}");
+    println!("smoke mapped={mapped} unmapped={unmapped}");
+    println!("smoke limit={with_limit} missing={missing}");
     Ok(())
 }
