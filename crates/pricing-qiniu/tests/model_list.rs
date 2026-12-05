@@ -189,6 +189,16 @@ fn parse_rejects_unknown_fields_and_invalid_inputs() {
         let res = parse_qiniu_model_list(bad_json);
         assert!(matches!(res, Err(InvalidJson(_))), "{bad_json}");
     }
+    let dup_data =
+        r#"{"object":"list","data":[["m","model",1,"system",128000,4096,"available"]],"data":[]}"#;
+    let dup_elem_id = single_item_with_replace(r#""id":"m""#, r#""id":"m","id":"other""#);
+    for dup_field in [dup_data, dup_elem_id.as_str()] {
+        let res = parse_qiniu_model_list(dup_field);
+        assert!(
+            matches!(&res, Err(InvalidJson(msg)) if msg.contains("重复字段")),
+            "{dup_field}: {res:?}"
+        );
+    }
     let extra_item = single_item_with_replace(r#""available"}"#, r#""available","extra":1}"#);
     let backtick_item = single_item_with_replace(r#""available"}"#, r#""available","`bad`f":1}"#);
     for (body, name) in [

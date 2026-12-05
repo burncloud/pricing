@@ -1,10 +1,12 @@
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::num::NonZeroU64;
 
 use pricing_mapping::ChannelModelName;
-use serde::Deserialize;
-use serde_json::Value;
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Number, Value};
 
 /// 七牛云模型清单里单条模型的服务状态。
 ///
@@ -159,6 +161,58 @@ const MODEL_FIELDS: [&str; 7] = [
     "max_tokens",
     "service_status",
 ];
+struct UniqueValue(Value);
+impl<'de> Deserialize<'de> for UniqueValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(UniqueVisitor).map(Self)
+    }
+}
+struct UniqueVisitor;
+impl<'de> Visitor<'de> for UniqueVisitor {
+    type Value = Value;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("无重复字段的 JSON 值")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+        let Some(num) = Number::from_f64(v) else {
+            return Err(de::Error::custom("非法的浮点数"));
+        };
+        Ok(Value::Number(num))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(UniqueValue(item)) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut obj = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if obj.contains_key(&key) {
+                return Err(de::Error::custom(format!("重复字段：{key:?}")));
+            }
+            let UniqueValue(val) = map.next_value()?;
+            obj.insert(key, val);
+        }
+        Ok(Value::Object(obj))
+    }
+}
 fn check_list_shape(value: &Value) -> Result<(), ParseError> {
     let Value::Object(root) = value else {
         return Err(ParseError::InvalidJson("顶层必须是 JSON 对象".into()));
@@ -189,10 +243,10 @@ fn check_list_shape(value: &Value) -> Result<(), ParseError> {
 ///
 /// JSON 非法、出现未知字段、字段取值或类型不合法或存在重复 `id` 时返回对应 [`ParseError`]。
 pub fn parse_qiniu_model_list(body: &str) -> Result<QiniuModelList, ParseError> {
-    let parsed: Result<Value, _> = serde_json::from_str(body);
-    let value = parsed.map_err(|err| ParseError::InvalidJson(err.to_string()))?;
-    check_list_shape(&value)?;
-    let decoded: Result<RawList, _> = serde_json::from_value(value);
+    let parsed: Result<UniqueValue, _> = serde_json::from_str(body);
+    let unique = parsed.map_err(|err| ParseError::InvalidJson(err.to_string()))?;
+    check_list_shape(&unique.0)?;
+    let decoded: Result<RawList, _> = serde_json::from_value(unique.0);
     let raw = decoded.map_err(|err| ParseError::InvalidJson(err.to_string()))?;
     if raw.object != "list" {
         return Err(ParseError::UnexpectedObject { found: raw.object });
