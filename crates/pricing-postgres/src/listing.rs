@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::num::NonZeroU64;
 
@@ -105,7 +105,7 @@ pub trait CatalogSink {
     fn apply(&self, entry: &CatalogEntry) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
-/// 计算上下架计划失败：`Store` 为读取上下架记录失败，`Price` 为读取生效售价时存储层失败。
+/// 计算上下架计划失败：`Store` 为读取上下架记录失败，`Price` 为读取生效售价时存储层失败，`Input` 为输入不合法（`candidates` 中同一 `model` 重复，或 `offered` 非空时存在不在 `offered` 中的候选 `model`）。
 #[allow(missing_docs, reason = "变体说明写在枚举文档里")]
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
@@ -114,6 +114,8 @@ pub enum PlanError {
     Store(#[source] StoreError),
     #[error("读取生效售价失败：{0}")]
     Price(#[source] SnapshotError),
+    #[error("上下架计划输入不合法：候选模型重复或不在在售清单中")]
+    Input,
 }
 
 /// 执行上下架计划失败：`Store` 为执行前参数校验失败（时刻或上限越界）或写入上下架记录失败，`Sink` 为调用 [`CatalogSink::apply`] 写目录失败。
@@ -125,7 +127,9 @@ pub enum ApplyError<E> {
     Sink(E),
 }
 
-fn latest_state(records: &[ListingRecord]) -> BTreeMap<String, (ListingAction, NonZeroU64)> {
+pub(crate) fn latest_state(
+    records: &[ListingRecord],
+) -> BTreeMap<String, (ListingAction, NonZeroU64)> {
     let mut state = BTreeMap::new();
     for record in records {
         state.insert(
@@ -136,14 +140,27 @@ fn latest_state(records: &[ListingRecord]) -> BTreeMap<String, (ListingAction, N
     state
 }
 
+fn check_inputs(offered: &[ModelId], candidates: &[ListingCandidate]) -> Result<(), PlanError> {
+    let mut seen = BTreeSet::new();
+    for item in candidates {
+        if !seen.insert(item.model.0.as_str()) {
+            return Err(PlanError::Input);
+        }
+        if !offered.is_empty() && !offered.contains(&item.model) {
+            return Err(PlanError::Input);
+        }
+    }
+    Ok(())
+}
+
 impl PostgresPriceVersions {
     /// 按当前在售清单、候选模型、请求时刻的生效售价与上下架记录计算上下架计划。
     ///
-    /// 只读，不写任何表。调用方保证 `candidates` 是 `offered` 的子集且 `model` 不重复；同一模型既要下架又要上架时，`changes` 里下架在前、上架在后，最终状态是上架。`offered` 为空时不下架任何模型（空清单当作拉取异常，交给 `T-0012-8`）；在 `offered` 里但没进 `candidates` 的已上架模型保持上架，不自动下架。时间 `at` 由调用方给，本模块不读时钟。
+    /// 只读，不写任何表。读库前先校验输入：`candidates` 中同一 `model` 不得重复（不论 `offered` 是否为空）；`offered` 非空时，每个候选的 `model` 都必须出现在 `offered` 中（按 `ModelId` 字符串精确比较，区分大小写）；不满足则返回 [`PlanError::Input`]，不读取上下架记录与售价。`offered` 为空时当作拉取异常（交给 `T-0012-8`），不下架任何模型，此时不做子集检查，仍按生效售价处理 `candidates`（重复模型检查同样生效）。在 `offered` 里但没进 `candidates` 的已上架模型保持上架，不自动下架。`changes` 中下架在前、上架在后，各自保持确定顺序。每个模型的当前状态按 `listing_records` 中 `id` 最大的最近一条记录决定。时间 `at` 由调用方给，本模块不读时钟。
     ///
     /// # Errors
     ///
-    /// 读取上下架记录失败返回 [`PlanError::Store`]；读取生效售价遇到存储层失败（[`SnapshotError::Store`]）整体中止并返回 [`PlanError::Price`]。
+    /// `candidates` 中同一 `model` 重复，或 `offered` 非空时存在不在 `offered` 中的候选 `model`，在读库前返回 [`PlanError::Input`]；读取上下架记录失败返回 [`PlanError::Store`]；读取生效售价遇到存储层失败（[`SnapshotError::Store`]）整体中止并返回 [`PlanError::Price`]。
     pub async fn plan_listing(
         &self,
         channel: &ChannelId,
@@ -151,8 +168,9 @@ impl PostgresPriceVersions {
         candidates: &[ListingCandidate],
         at: UnixMillis,
     ) -> Result<ListingPlan, PlanError> {
+        check_inputs(offered, candidates)?;
         let records = self
-            .listing_records(channel)
+            .latest_listing_records(channel)
             .await
             .map_err(PlanError::Store)?;
         let state = latest_state(&records);
@@ -205,7 +223,12 @@ impl PostgresPriceVersions {
 
     /// 执行上下架计划：先校验全部变更与时刻，再按顺序逐条先经 [`CatalogSink`] 写目录、后写 `listing_records`。
     ///
-    /// 校验全部通过之前不调用 `sink`、不写表。遇到第一个失败就停下返回，之前成功的保留；因为 [`Self::plan_listing`] 的状态来自记录，重新规划会从没记录的那条继续；目录写成功但记录写失败时，目录已变而记录缺失：下一次规划只要输入里仍有这个模型（候选相同）就会重做这一条（要求 `sink` 幂等）并补上记录；若该模型此时已不在在售清单里，计划不会涉及它，目录里的上架会一直留着，需要对账（已记为后续任务）。时间 `at` 由调用方给，本模块不读时钟。
+    /// 校验全部通过之前不调用 `sink`、不写表。遇到第一个失败就停下返回，之前成功的保留；因为 [`Self::plan_listing`] 的状态来自 `listing_records` 而不是目录，重新规划会从没写上记录的那条继续。目录写成功但记录写失败时，目录已变而记录缺失：
+    /// - 上架写记录失败时，下一次 [`Self::plan_listing`] 会重做这一条（要求 `sink` 幂等）并补上记录，仅当该模型仍在 `candidates` 中、库中尚无记录或最近一条旧记录与本次目标不同（动作或 `max_output_tokens` 不同），且重做时 `model == official` 并仍读得到可用的生效售价；
+    /// - 因 `max_output_tokens` 变化重新上架而记录写失败时，旧的 `Listed` 记录仍在库中，若该模型随后从非空 `offered` 中消失，规划会据旧记录生成下架；
+    /// - 首次上架（或最近一条记录为 `Delisted`，库中无当前 `Listed` 记录）写目录成功而记录失败后，若该模型此时已不在非空 `offered` 中，规划不会涉及它，目录里的上架会残留；下架写目录成功而记录失败后，若该模型未回到 `offered` 且 `offered` 非空会重做下架，但若以与旧 `Listed` 记录相同的 `max_output_tokens` 回到 `candidates`，规划不会生成上架，目录里的下架也会残留；上述残留均需对账（后续任务实现）。
+    ///
+    /// 时间 `at` 由调用方给，本模块不读时钟。
     ///
     /// # Errors
     ///
