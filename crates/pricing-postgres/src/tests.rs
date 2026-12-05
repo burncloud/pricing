@@ -1888,6 +1888,85 @@ fn propose_selling_uses_stored_coefficient_and_no_discount_fallback() -> TestRes
 }
 
 #[test]
+fn propose_selling_uses_non_unit_param_coefficient_without_stored_row() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let orig = prices(Currency::Usd, 1_000, 101, 4_000);
+        let off = official("o-100", 100, orig);
+        let model = off.model.clone();
+        pv_ok(store.insert_official(off).await)?;
+        let direct = ChannelId("direct".into());
+        let got_up = propose_at(&store, "direct", ratio(11, 10), 150, "cand-up").await?;
+        let p_up = prices(Currency::Usd, 1_100, 112, 4_400);
+        let mut want_up = want_cand("cand-up", 150, p_up, "o-100", NO_DISCOUNT_VERSION_ID);
+        want_up.channel = direct.clone();
+        assert_eq!(got_up, want_up);
+        let read_up = pv_ok(store.candidate_at(&direct, &model, UnixMillis(150)).await)?;
+        assert_eq!(read_up, want_up);
+        let sell_up = store.selling_at(&direct, &model, UnixMillis(150)).await;
+        assert_err_code(sell_up, "none");
+        let d_ch = discount("d-ch-100", DiscountScope::Channel, 100, 9);
+        let ch = d_ch.channel.clone();
+        pv_ok(store.insert_discount(d_ch).await)?;
+        let got_down = propose_at(&store, "qiniu", ratio(95, 100), 150, "cand-down").await?;
+        let p_down = prices(Currency::Usd, 950, 96, 3_800);
+        let want_down = want_cand("cand-down", 150, p_down, "o-100", "d-ch-100");
+        assert_eq!(got_down, want_down);
+        let read_down = pv_ok(store.candidate_at(&ch, &model, UnixMillis(150)).await)?;
+        assert_eq!(read_down, want_down);
+        let sell_down = store.selling_at(&ch, &model, UnixMillis(150)).await;
+        assert_err_code(sell_down, "none");
+        let coeffs = count(store.pool(), "channel_sale_coefficient_versions").await;
+        assert_eq!(coeffs, 0);
+        assert_eq!(count(store.pool(), "selling_candidate_versions").await, 2);
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn propose_selling_rejects_corrupt_mixed_currency_official_without_writing() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let cands = "selling_candidate_versions";
+        let row = official("o-mix", 100, prices(Currency::Usd, 1_000, 200, 4_000));
+        pv_ok(store.insert_official(row).await)?;
+        let disable = concat!(
+            "ALTER TABLE official_price_versions ",
+            "DISABLE TRIGGER official_price_versions_reject_update",
+        );
+        let drop_check = concat!(
+            "ALTER TABLE official_price_versions ",
+            "DROP CONSTRAINT official_price_versions_currency_same_check",
+        );
+        for sql in [disable, drop_check] {
+            sqlx::query(sql).execute(store.pool()).await?;
+        }
+        let mix_out = concat!(
+            "UPDATE official_price_versions ",
+            "SET output_currency = 'CNY' WHERE id = 'o-mix'",
+        );
+        let mix_in = concat!(
+            "UPDATE official_price_versions ",
+            "SET input_currency = 'CNY', output_currency = 'USD' WHERE id = 'o-mix'",
+        );
+        for (sql, cid) in [(mix_out, "c-mix-out"), (mix_in, "c-mix-in")] {
+            sqlx::query(sql).execute(store.pool()).await?;
+            let result = propose_at(&store, "qiniu", ratio(1, 1), 150, cid).await;
+            assert!(matches!(
+                result,
+                Err(ProposeError::Store(PriceVersionError::Storage(
+                    StoreError::Corrupt
+                )))
+            ));
+            assert_eq!(count(store.pool(), cands).await, 0);
+        }
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 0);
+        Ok(())
+    })
+}
+
+#[test]
 fn discount_marker_is_reserved_in_insert_and_database() -> TestResult {
     run_pg(async {
         let store = fresh_store().await?;
