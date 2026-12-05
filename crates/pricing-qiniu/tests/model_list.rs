@@ -15,8 +15,8 @@ use pricing_fetch::{
     VersionSink,
 };
 use pricing_mapping::{
-    ChannelModelName as Name, MapRule, MappedEntry, MappingOutcome, MappingRule, MappingRules,
-    MappingTable, OfficialModel, OfficialModels, UnmappedEntry, UnmappedReason,
+    ChannelModelName as Name, MapRule, MappedEntry, MappingRule, MappingRules, MappingTable,
+    OfficialModel, OfficialModels, UnmappedEntry, UnmappedReason,
 };
 use pricing_qiniu::{
     classify_output_limits, diff_model_lists, map_offered_models, parse_qiniu_model_list,
@@ -73,12 +73,9 @@ fn known(value: u64) -> Result<MaxOutputTokens, Box<dyn Error>> {
 fn official(platform: &str, model: &str) -> OfficialModel {
     OfficialModel::new(PlatformId(platform.into()), ModelId(model.into()))
 }
-fn unmapped_no_match(channel: &ChannelId, name: &str) -> Result<MappingOutcome, Box<dyn Error>> {
-    Ok(MappingOutcome::Unmapped {
-        channel: channel.clone(),
-        channel_model: cm(name)?,
-        reason: UnmappedReason::NoExactMatch,
-    })
+fn unmapped_no_match(channel: &ChannelId, name: &str) -> Result<UnmappedEntry, Box<dyn Error>> {
+    let reason = UnmappedReason::NoExactMatch;
+    Ok(UnmappedEntry::new(channel.clone(), cm(name)?, reason))
 }
 fn item_with_max(id: &str, status: &str, max_tokens: u64) -> String {
     format!(
