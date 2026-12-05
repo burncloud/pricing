@@ -2638,6 +2638,32 @@ fn review_candidate_keeps_the_error_when_the_candidate_id_is_used_at_another_tim
     })
 }
 
+#[test]
+fn review_candidate_keeps_the_error_when_a_same_id_and_time_row_differs_in_price() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let live = selling("c-100", 100, prices(Currency::Usd, 100, 50, 200));
+        let candidate = selling("c-100", 100, prices(Currency::Usd, 110, 50, 200));
+        let (ch, m) = (&live.channel, &live.model);
+        pv_ok(store.insert_candidate(candidate).await)?;
+        pv_ok(store.insert_selling(live.clone()).await)?;
+        let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
+        let t = ChangeThreshold::default();
+        let sink = WriteAlertSink::new(Vec::new());
+        let input = check("q-1", 100, ok_f, mapped, t);
+        let got = store.review_candidate(&input, &sink).await;
+        let Err(PromoteError::Store(err)) = got else {
+            panic!("expected insert conflict error, got {got:?}");
+        };
+        assert!(matches!(code(&err), "id" | "duplicate"));
+        assert_eq!(pv_ok(store.pending_confirmations().await)?, Vec::new());
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 1);
+        assert_eq!(selling_row(&store, ch, m, 100).await, live);
+        assert_eq!(alert_text(sink)?, "");
+        Ok(())
+    })
+}
+
 fn usage(model: &str, input: u64, cached: u64, output: u64) -> ModelUsage {
     ModelUsage {
         model: ModelId(model.into()),
