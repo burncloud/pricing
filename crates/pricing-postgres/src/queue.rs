@@ -190,14 +190,20 @@ impl PostgresPriceVersions {
             }
             Err(error) => return Err(error),
         };
-        match self.promote_selling_with_audit(candidate, &check.id, check.at).await {
+        match self
+            .promote_selling_with_audit(candidate, &check.id, check.at)
+            .await
+        {
             Ok(version) => Ok(ReviewOutcome::Promoted(version)),
             Err(error) => match error {
                 PriceVersionError::Rejected(PriceVersionRejection::DuplicateEffectiveAt)
                 | PriceVersionError::Storage(StoreError::DuplicateId) => {
-                    self.already_promoted(check, PromoteError::Store(error)).await
+                    self.already_promoted(check, PromoteError::Store(error))
+                        .await
                 }
-                other => Err(PromoteError::Store(other)),
+                other @ (PriceVersionError::Rejected(_) | PriceVersionError::Storage(_)) => {
+                    Err(PromoteError::Store(other))
+                }
             },
         }
     }
@@ -284,7 +290,10 @@ impl PostgresPriceVersions {
         candidate_at: UnixMillis,
         original: PriceVersionError<StoreError>,
     ) -> Result<ReviewOutcome, PromoteError> {
-        match self.pending_by_candidate(channel, model, candidate_at).await {
+        match self
+            .pending_by_candidate(channel, model, candidate_at)
+            .await
+        {
             Ok(Some(existing)) => Ok(ReviewOutcome::Queued(existing)),
             Ok(None) => Err(PromoteError::Store(original)),
             Err(error) => Err(PromoteError::Store(error)),

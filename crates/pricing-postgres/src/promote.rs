@@ -87,7 +87,10 @@ impl PostgresPriceVersions {
         at: UnixMillis,
         threshold: ChangeThreshold,
     ) -> Result<PromoteOutcome, PromoteError> {
-        match self.evaluate_candidate(channel, model, at, threshold).await? {
+        match self
+            .evaluate_candidate(channel, model, at, threshold)
+            .await?
+        {
             CandidateDecision::Blocked(reasons) => Ok(PromoteOutcome::Blocked(reasons)),
             CandidateDecision::Pass(candidate) => {
                 self.insert_selling(candidate.clone())

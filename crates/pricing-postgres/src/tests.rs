@@ -447,7 +447,10 @@ fn official_versions_follow_time_and_reject_mutation() {
         )
         .await;
         assert!(idx_def.contains("UNIQUE INDEX"), "{idx_def}");
-        assert!(idx_def.contains("WHERE (candidate_at IS NOT NULL)"), "{idx_def}");
+        assert!(
+            idx_def.contains("WHERE (candidate_at IS NOT NULL)"),
+            "{idx_def}"
+        );
         assert_eq!(
             columns(store.pool(), "pending_auto_promotions").await,
             "candidate_at,channel,check_id,id,model,pending_id,promoted_at,selling_version_id"
@@ -459,10 +462,12 @@ fn official_versions_follow_time_and_reject_mutation() {
         let audit_triggers = scalar(
             store.pool(),
             concat!(
-                "SELECT DISTINCT trigger_name FROM information_schema.triggers ",
-                "WHERE trigger_schema = current_schema() ",
-                "AND event_object_table = 'pending_auto_promotions' ",
-                "ORDER BY trigger_name",
+                "SELECT t.tgname FROM pg_trigger t ",
+                "JOIN pg_class c ON c.oid = t.tgrelid ",
+                "JOIN pg_namespace n ON n.oid = c.relnamespace ",
+                "WHERE n.nspname = current_schema() ",
+                "AND c.relname = 'pending_auto_promotions' ",
+                "AND NOT t.tgisinternal ORDER BY t.tgname",
             ),
         )
         .await;
@@ -3846,7 +3851,10 @@ fn pending_confirmations_unique_index_guards_candidates_only() -> TestResult {
         };
         assert_eq!(db.code().as_deref(), Some("23505"));
         assert_eq!(db.constraint(), Some(crate::store::PENDING_CANDIDATE));
-        assert_eq!(crate::store::PENDING_CANDIDATE, "pending_confirmations_candidate_key");
+        assert_eq!(
+            crate::store::PENDING_CANDIDATE,
+            "pending_confirmations_candidate_key"
+        );
         insert_raw_pending(pool, "p-null-1", "qiniu", "gpt-4o-mini", None).await?;
         insert_raw_pending(pool, "p-null-2", "qiniu", "gpt-4o-mini", None).await?;
         insert_raw_pending(pool, "p-time", "qiniu", "gpt-4o-mini", Some(300)).await?;
@@ -3919,7 +3927,10 @@ fn migration_0009_precheck_aborts_on_duplicates_and_succeeds_when_clean() -> Tes
             insert_raw_pending(cpool, id, "qiniu", "gpt-4o-mini", at).await?;
         }
         sqlx::raw_sql(MIG_0009).execute(cpool).await?;
-        assert_eq!(scalar(cpool, HAS_IDX).await, "pending_confirmations_candidate_key");
+        assert_eq!(
+            scalar(cpool, HAS_IDX).await,
+            "pending_confirmations_candidate_key"
+        );
         let dup = insert_raw_pending(cpool, "c-dup", "qiniu", "gpt-4o-mini", Some(200)).await;
         let Err(sqlx::Error::Database(db)) = dup else {
             panic!("expected rebuilt unique index to reject duplicate, got {dup:?}");
@@ -3975,15 +3986,23 @@ fn pending_conflict_recovery_reads_existing_and_preserves_errors() -> TestResult
         let found = pv_ok(store.pending_by_candidate(&ch, &m, UnixMillis(200)).await)?;
         let existing = found.expect("existing pending");
         assert_eq!(existing.id, "q-sql");
-        let other_got = store.pending_by_candidate(&ch, &other_m, UnixMillis(200)).await;
+        let other_got = store
+            .pending_by_candidate(&ch, &other_m, UnixMillis(200))
+            .await;
         assert_eq!(pv_ok(other_got)?, None);
         let empty_ch = ChannelId(String::new());
         let nul_m = ModelId("gpt\0x".into());
-        let bad_empty = store.pending_by_candidate(&empty_ch, &m, UnixMillis(200)).await;
+        let bad_empty = store
+            .pending_by_candidate(&empty_ch, &m, UnixMillis(200))
+            .await;
         assert_err_code(bad_empty, "empty");
-        let bad_nul = store.pending_by_candidate(&ch, &nul_m, UnixMillis(200)).await;
+        let bad_nul = store
+            .pending_by_candidate(&ch, &nul_m, UnixMillis(200))
+            .await;
         assert_err_code(bad_nul, "nul");
-        let bad_clock = store.pending_by_candidate(&ch, &m, UnixMillis(u64::MAX)).await;
+        let bad_clock = store
+            .pending_by_candidate(&ch, &m, UnixMillis(u64::MAX))
+            .await;
         assert_err_code(bad_clock, "clock");
 
         let sink = WriteAlertSink::new(Vec::new());
@@ -4015,12 +4034,16 @@ fn pending_conflict_recovery_reads_existing_and_preserves_errors() -> TestResult
         let u200 = UnixMillis(200);
         let got = store.pending_after_conflict(&ch, &m, u200, orig()).await?;
         assert_eq!(got, ReviewOutcome::Queued(existing));
-        let missing = store.pending_after_conflict(&ch, &m, UnixMillis(999), orig()).await;
+        let missing = store
+            .pending_after_conflict(&ch, &m, UnixMillis(999), orig())
+            .await;
         let Err(PromoteError::Store(err)) = missing else {
             panic!("expected original duplicate error, got {missing:?}");
         };
         assert_eq!(code(&err), "duplicate");
-        let query_err = store.pending_after_conflict(&empty_ch, &m, u200, orig()).await;
+        let query_err = store
+            .pending_after_conflict(&empty_ch, &m, u200, orig())
+            .await;
         let Err(PromoteError::Store(err)) = query_err else {
             panic!("expected query error, got {query_err:?}");
         };
@@ -4131,7 +4154,10 @@ fn review_candidate_skips_audit_without_pending_or_after_manual_confirm() -> Tes
         let c_recheck = check("q-m2", 200, ok_f, mapped, wide);
         let r_recheck = store_manual.review_candidate(&c_recheck, &sink).await?;
         assert_eq!(r_recheck, ReviewOutcome::Promoted(cand_manual));
-        assert_eq!(count(store_manual.pool(), "pending_auto_promotions").await, 0);
+        assert_eq!(
+            count(store_manual.pool(), "pending_auto_promotions").await,
+            0
+        );
         Ok(())
     })
 }

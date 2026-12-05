@@ -8,7 +8,6 @@ CREATE TABLE pending_auto_promotions (
     check_id TEXT NOT NULL,
     promoted_at BIGINT NOT NULL,
     CONSTRAINT pending_auto_promotions_pkey PRIMARY KEY (id),
-    CONSTRAINT pending_auto_promotions_pending_fkey FOREIGN KEY (pending_id) REFERENCES pending_confirmations (id),
     CONSTRAINT pending_auto_promotions_candidate_key UNIQUE (channel, model, candidate_at),
     CONSTRAINT pending_auto_promotions_pending_id_check CHECK (pending_id <> ''),
     CONSTRAINT pending_auto_promotions_channel_check CHECK (channel <> ''),
