@@ -2972,6 +2972,16 @@ fn selling_table_lists_the_latest_effective_price_per_model_in_byte_order() -> T
             let got = pv_ok(store.selling_at(&row.channel, &row.model, u250).await)?;
             assert_eq!(&got, row);
         }
+        assert_eq!(scalar(store.pool(), "SHOW server_encoding").await, "UTF8");
+        let zh = put_sell(&store, "s-zh", "qiniu", "模型", 250, p1).await?;
+        let utf8 = pv_ok(store.selling_table_at(&q, u250).await)?;
+        let mut expected = t250;
+        expected.push(zh);
+        assert_eq!(utf8, expected);
+        let names: Vec<&str> = utf8.iter().map(|r| r.model.0.as_str()).collect();
+        let mut by_rust = names.clone();
+        by_rust.sort_unstable();
+        assert_eq!(names, by_rust);
         Ok(())
     })
 }
