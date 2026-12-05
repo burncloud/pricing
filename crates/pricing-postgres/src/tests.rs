@@ -2864,6 +2864,7 @@ fn selling_snapshot_maps_unreadable_inputs_to_no_price() -> TestResult {
 
     run_pg(async {
         let store = fresh_store().await?;
+        store.pool().close().await;
         let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
         let (ech, em) = (ChannelId(String::new()), ModelId(String::new()));
         let (nch, nm) = (ChannelId("q\0x".into()), ModelId("g\0x".into()));
