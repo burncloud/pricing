@@ -2009,6 +2009,22 @@ fn discount_marker_is_reserved_in_insert_and_database() -> TestResult {
 }
 
 #[test]
+fn discount_model_name_error_takes_precedence_over_reserved_id() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        for (model, want, at) in [("", "empty", 100), ("gpt\0-4o", "nul", 200)] {
+            let scope = DiscountScope::Model(ModelId(model.into()));
+            let bad = discount(NO_DISCOUNT_VERSION_ID, scope, at, 9);
+            assert_err_code(store.insert_discount(bad.clone()).await, want);
+            let via_trait = PriceVersions::insert_discount(&store, bad).await;
+            assert_err_code(via_trait, want);
+        }
+        assert_eq!(count(store.pool(), "discount_versions").await, 0);
+        Ok(())
+    })
+}
+
+#[test]
 fn decode_candidate_discount_tells_marker_from_real_ids() -> TestResult {
     assert_eq!(NO_DISCOUNT_VERSION_ID, "pricing:no-discount");
     let ver = |s: &str| CandidateDiscount::Version(DiscountVersionId(s.into()));
@@ -2017,6 +2033,8 @@ fn decode_candidate_discount_tells_marker_from_real_ids() -> TestResult {
         ("d-ch-100", ver("d-ch-100")),
         ("pricing:no-discount-2", ver("pricing:no-discount-2")),
         ("Pricing:no-discount", ver("Pricing:no-discount")),
+        (" pricing:no-discount", ver(" pricing:no-discount")),
+        ("pricing:no-discount ", ver("pricing:no-discount ")),
         ("", ver("")),
     ] {
         let id = DiscountVersionId(raw.into());
