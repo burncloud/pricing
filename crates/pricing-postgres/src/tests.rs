@@ -2367,16 +2367,17 @@ fn format_alert_escapes_logfmt_values_and_stays_one_line() {
         model: ModelId("m\u{1}\u{7f}\u{85}好".into()),
         candidate_at: Some(UnixMillis(7)),
         created_at: UnixMillis(9),
-        reasons: vec!["r\tz".into(), "k".into()],
+        reasons: vec!["r\tz".into(), "k\u{2028}\u{2029}".into()],
     };
     let line = crate::format_alert(&entry);
     let want = concat!(
         "event=\"price_confirmation_pending\" id=\"a\\\"b\\\\c\" ",
         "channel=\"q\\nx\\r\\ty\" model=\"m\\u0001\\u007f\\u0085好\" ",
-        "at=9 candidate_at=7 reasons=\"r\\tz,k\"",
+        "at=9 candidate_at=7 reasons=\"r\\tz,k\\u2028\\u2029\"",
     );
     assert_eq!(line, want);
     assert!(!line.contains('\n') && !line.contains('\r'));
+    assert!(!line.contains('\u{2028}') && !line.contains('\u{2029}'));
     let no_cand = PendingConfirmation {
         candidate_at: None,
         ..entry
@@ -2516,7 +2517,67 @@ fn review_candidate_is_idempotent_for_a_repeated_candidate_check() -> TestResult
         };
         assert_eq!(other.id, "q-4");
         assert_eq!(count(store.pool(), "pending_confirmations").await, 3);
-        assert_eq!(alert_text(sink2)?.lines().count(), 2);
+        let other_ch_cand = SellingPriceVersion {
+            channel: ChannelId("other".into()),
+            ..selling("c-ch", 200, prices(Currency::Usd, 0, 3, 7))
+        };
+        pv_ok(store.insert_candidate(other_ch_cand).await)?;
+        let other_ch_in = CandidateCheck::new(
+            "q-5".into(),
+            ChannelId("other".into()),
+            ModelId("gpt-4o-mini".into()),
+            UnixMillis(200),
+            ok_f,
+            mapped,
+            t,
+        );
+        let other_ch_res = store.review_candidate(&other_ch_in, &sink2).await?;
+        let ReviewOutcome::Queued(other_ch) = other_ch_res else {
+            panic!("expected queued for other channel, got {other_ch_res:?}");
+        };
+        assert_eq!(other_ch.id, "q-5");
+        assert_eq!(count(store.pool(), "pending_confirmations").await, 4);
+        assert_eq!(alert_text(sink2)?.lines().count(), 3);
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_rejects_a_reused_id_before_deduplicating() -> TestResult {
+    run_pg(async {
+        let (store, _, cand) = seed_price_drop().await?;
+        let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
+        let t = ChangeThreshold::default();
+        let sink = WriteAlertSink::new(Vec::new());
+        let c1 = check("q-1", 200, ok_f, mapped, t);
+        let r1 = store.review_candidate(&c1, &sink).await?;
+        let ReviewOutcome::Queued(first) = r1 else {
+            panic!("expected queued, got {r1:?}");
+        };
+        assert_eq!(first.id, "q-1");
+        let c300 = selling("c-300", 300, cand.prices);
+        pv_ok(store.insert_candidate(c300).await)?;
+        let c2 = check("q-2", 300, ok_f, mapped, t);
+        let r2 = store.review_candidate(&c2, &sink).await?;
+        let ReviewOutcome::Queued(second) = r2 else {
+            panic!("expected queued, got {r2:?}");
+        };
+        assert_eq!(second.id, "q-2");
+        let bad_cases = [
+            (check("q-2", 200, ok_f, mapped, t), "id"),
+            (check("q-1", 300, ok_f, mapped, t), "id"),
+            (check("", 200, ok_f, mapped, t), "empty"),
+            (check("q-\u{0}x", 200, ok_f, mapped, t), "nul"),
+        ];
+        for (input, expected) in bad_cases {
+            let got = store.review_candidate(&input, &sink).await;
+            let Err(PromoteError::Store(err)) = got else {
+                panic!("expected {expected} error, got {got:?}");
+            };
+            assert_eq!(code(&err), expected);
+        }
+        assert_eq!(count(store.pool(), "pending_confirmations").await, 2);
+        assert_eq!(alert_text(sink)?.lines().count(), 2);
         Ok(())
     })
 }
@@ -2541,11 +2602,14 @@ fn review_candidate_rechecking_a_promoted_candidate_returns_the_same_version() -
         assert_eq!(pv_ok(store.pending_confirmations().await)?, Vec::new());
         assert_eq!(count(store.pool(), "selling_price_versions").await, 1);
         let existing = selling("s-200", 200, p);
-        pv_ok(store.insert_selling(existing.clone()).await)?;
+        pv_ok(store.insert_selling(existing).await)?;
         pv_ok(store.insert_candidate(selling("c-200", 200, p)).await)?;
         let c3 = check("q-3", 200, ok_f, mapped, t);
-        let third_res = store.review_candidate(&c3, &sink).await?;
-        assert_eq!(third_res, ReviewOutcome::Promoted(existing));
+        let got = store.review_candidate(&c3, &sink).await;
+        let Err(PromoteError::Store(err)) = got else {
+            panic!("expected duplicate effective_at error, got {got:?}");
+        };
+        assert_eq!(code(&err), "duplicate");
         assert_eq!(pv_ok(store.pending_confirmations().await)?, Vec::new());
         assert_eq!(count(store.pool(), "selling_price_versions").await, 2);
         Ok(())

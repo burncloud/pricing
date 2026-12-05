@@ -131,10 +131,11 @@ const SELECT_PENDING: &str = concat!(
     "SELECT id, channel, model, candidate_at, created_at, reasons ",
     "FROM pending_confirmations ORDER BY created_at, id",
 );
-const SELECT_PENDING_FOR_CANDIDATE: &str = concat!(
+const SELECT_PENDING_FOR_CHECK: &str = concat!(
     "SELECT id, channel, model, candidate_at, created_at, reasons ",
-    "FROM pending_confirmations WHERE channel = $1 AND model = $2 AND candidate_at = $3 ",
-    "ORDER BY created_at, id LIMIT 1",
+    "FROM pending_confirmations WHERE id = $1 OR ",
+    "(channel = $2 AND model = $3 AND candidate_at = $4) ",
+    "ORDER BY (id = $1) DESC, created_at, id LIMIT 1",
 );
 const INSERT_LISTING: &str = concat!(
     "INSERT INTO listing_records (channel, model, action, reason, ",
@@ -688,16 +689,17 @@ impl PostgresPriceVersions {
             .map_err(PriceVersionError::Storage)
     }
 
-    /// 查询同一候选 `(channel, model, candidate_at)` 最早的一条待确认记录。
-    pub(crate) async fn pending_for_candidate(
+    pub(crate) async fn pending_for_check(
         &self,
+        id: &str,
         channel: &ChannelId,
         model: &ModelId,
         candidate_at: UnixMillis,
     ) -> Result<Option<PendingConfirmation>, PriceVersionError<StoreError>> {
-        texts(&[&channel.0, &model.0]).map_err(PriceVersionError::Storage)?;
+        texts(&[id, &channel.0, &model.0]).map_err(PriceVersionError::Storage)?;
         let candidate_at = clock(candidate_at).map_err(PriceVersionError::Storage)?;
-        let row = sqlx::query(SELECT_PENDING_FOR_CANDIDATE)
+        let row = sqlx::query(SELECT_PENDING_FOR_CHECK)
+            .bind(id)
             .bind(channel.0.as_str())
             .bind(model.0.as_str())
             .bind(candidate_at)

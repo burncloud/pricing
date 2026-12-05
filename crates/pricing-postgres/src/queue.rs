@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::io::Write;
 use std::sync::{Mutex, PoisonError};
 
@@ -82,7 +83,9 @@ fn logfmt_value(value: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
             c => out.push(c),
         }
     }
@@ -90,7 +93,7 @@ fn logfmt_value(value: &str) -> String {
     out
 }
 
-/// 字符串值按 logfmt 转义（引号、反斜线、换行、回车、制表和其他控制字符），所以一条记录永远是一行；键值对、固定键序，没有候选时 `candidate_at=none`。
+/// 字符串值按 logfmt 转义（引号、反斜线、换行、回车、制表、其他控制字符与 Unicode 行/段分隔符），所以一条记录永远是一行；键值对、固定键序，没有候选时 `candidate_at=none`。
 #[must_use]
 pub fn format_alert(entry: &PendingConfirmation) -> String {
     let candidate = entry
@@ -149,8 +152,9 @@ impl PostgresPriceVersions {
     ///
     /// 幂等与去重：
     /// - 带候选时刻的入队以 `(channel, model, candidate_at)` 去重：若队列里已有同一候选的待确认记录且 `id != check.id`，直接返回该已有记录，不写新记录、不重复调用 `sink.alert`；此去重采用先查后写（单写者假设，没有唯一索引、也没有迁移，不防并发重复）；
+    /// - 去重只针对再次被拦截而入队的检查；已有待确认记录的候选若换了阈值等条件重新检查并通过，会直接转生效，旧记录保留（待确认记录没有「已处理」状态，由后续的确认与驳回任务处理）；
     /// - `candidate_at` 为 `None` 的入队（抓取失败、映射失败、缺价）不去重；
-    /// - 同一候选若已转为生效售价（`effective_at == check.at`），再次检查直接返回已生效的那一条 [`ReviewOutcome::Promoted`]，不报错、不入队；若候选 ID 已被其他生效时刻占用，则保留原错误。
+    /// - 同一候选已转为生效售价（当前生效行与该候选逐字段相等），再次检查返回该生效行 [`ReviewOutcome::Promoted`]，不报错、不入队；若生效行不是该候选转出来的（例如同一时刻另有手工生效行，或候选 ID 已被其他生效时刻占用），保留原错误。
     ///
     /// # Errors
     ///
@@ -202,8 +206,17 @@ impl PostgresPriceVersions {
         check: &CandidateCheck,
         error: PromoteError,
     ) -> Result<ReviewOutcome, PromoteError> {
-        match self.selling_at(&check.channel, &check.model, check.at).await {
-            Ok(row) if row.effective_at == check.at => Ok(ReviewOutcome::Promoted(row)),
+        let live = self
+            .selling_at(&check.channel, &check.model, check.at)
+            .await;
+        let Ok(row) = live else {
+            return Err(error);
+        };
+        let candidate = self
+            .candidate_at(&check.channel, &check.model, check.at)
+            .await;
+        match candidate {
+            Ok(found) if found == row => Ok(ReviewOutcome::Promoted(row)),
             _ => Err(error),
         }
     }
@@ -217,7 +230,7 @@ impl PostgresPriceVersions {
     ) -> Result<ReviewOutcome, PromoteError> {
         if let Some(at) = candidate_at {
             let existing = self
-                .pending_for_candidate(&check.channel, &check.model, at)
+                .pending_for_check(&check.id, &check.channel, &check.model, at)
                 .await
                 .map_err(PromoteError::Store)?;
             if let Some(found) = existing {
