@@ -3179,8 +3179,8 @@ fn plan_reads_the_price_at_request_time_for_the_channel_and_aborts_on_store_erro
         let wrong = plan_ok(store.plan_listing(&other, &off, &cands, u200).await)?;
         assert_eq!(wrong.changes, Vec::new());
         assert_eq!(wrong.skipped, [skp("gpt-a", SkipReason::NoPrice)]);
-        let bad_c = [cand("", "", 1)];
-        let bad = store.plan_listing(&ch, &off, &bad_c, u200).await;
+        let (bad_off, bad_c) = (mids(&[""]), [cand("", "", 1)]);
+        let bad = store.plan_listing(&ch, &bad_off, &bad_c, u200).await;
         assert!(matches!(
             bad,
             Err(PlanError::Price(SnapshotError::Store(_)))
@@ -3297,6 +3297,110 @@ fn plan_does_not_mass_delist_and_keeps_listed_offered_models() -> TestResult {
         let partial = qplan(&store, &["gpt-a", "gpt-b"], &[c4k("gpt-b")], 300).await?;
         assert_eq!(partial.changes, Vec::new());
         assert_eq!(partial.skipped, [skp("gpt-b", SkipReason::NoPrice)]);
+        Ok(())
+    })
+}
+
+#[test]
+fn plan_listing_rejects_duplicate_models_and_candidates_outside_offered() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let (ch, ech, u200) = (qiniu(), ChannelId(String::new()), UnixMillis(200));
+        let off = mids(&["gpt-a"]);
+        let outside = [c4k("gpt-a"), c4k("gpt-b")];
+        let got = store.plan_listing(&ch, &off, &outside, u200).await;
+        assert!(matches!(got, Err(PlanError::Input)));
+        let before = store.plan_listing(&ech, &off, &outside, u200).await;
+        assert!(matches!(before, Err(PlanError::Input)));
+        let wrong_case = [c4k("GPT-A")];
+        let got_case = store.plan_listing(&ch, &off, &wrong_case, u200).await;
+        assert!(matches!(got_case, Err(PlanError::Input)));
+        let dup = [c4k("gpt-a"), cand("gpt-a", "gpt-a", 8192)];
+        let got_dup = store.plan_listing(&ch, &off, &dup, u200).await;
+        assert!(matches!(got_dup, Err(PlanError::Input)));
+        let dup_before = store.plan_listing(&ech, &off, &dup, u200).await;
+        assert!(matches!(dup_before, Err(PlanError::Input)));
+        let ok = qplan(&store, &["gpt-a"], &[c4k("gpt-a")], 200).await?;
+        assert_eq!(ok.changes, Vec::new());
+        assert_eq!(ok.skipped, [skp("gpt-a", SkipReason::NoPrice)]);
+        let sub = qplan(&store, &["gpt-a", "gpt-b"], &[c4k("gpt-b")], 200).await?;
+        assert_eq!(sub.changes, Vec::new());
+        assert_eq!(sub.skipped, [skp("gpt-b", SkipReason::NoPrice)]);
+        put_price(&store, "gpt-a", "s-a", 100, std_prices()).await?;
+        let open = qplan(&store, &[], &[c4k("gpt-a")], 200).await?;
+        assert_eq!(open.changes, [chg("gpt-a", ListingAction::Listed, 4096)]);
+        assert_eq!(open.skipped, Vec::new());
+        let empty_dup = [c4k("gpt-a"), c4k("gpt-a")];
+        let got_empty_dup = store.plan_listing(&ch, &[], &empty_dup, u200).await;
+        assert!(matches!(got_empty_dup, Err(PlanError::Input)));
+        Ok(())
+    })
+}
+
+#[test]
+fn latest_listing_records_match_scanning_all_records() -> TestResult {
+    use ListingAction::{Delisted, Listed};
+    run_pg(async {
+        let store = fresh_store().await?;
+        let (ch, other) = (qiniu(), ChannelId("other".into()));
+        let rows = [
+            (cat_entry("gpt-a", Listed, 4096, 100), REASON_LISTED),
+            (cat_entry("gpt-a", Delisted, 4096, 200), REASON_DELISTED),
+            (cat_entry("gpt-a", Listed, 8192, 50), REASON_LISTED),
+            (cat_entry("gpt-b", Listed, 2048, 300), REASON_LISTED),
+            (cat_entry("gpt-b", Delisted, 2048, 150), REASON_DELISTED),
+        ];
+        for (entry, reason) in rows {
+            store.insert_listing(&entry, reason).await?;
+        }
+        let other_row = CatalogEntry {
+            channel: other.clone(),
+            model: mid("gpt-a"),
+            action: Delisted,
+            max_output_tokens: nz(1024),
+            at: UnixMillis(999),
+        };
+        store.insert_listing(&other_row, REASON_DELISTED).await?;
+        let latest = store.latest_listing_records(&ch).await?;
+        let all = store.listing_records(&ch).await?;
+        assert_eq!(latest.len(), 2);
+        assert_eq!(all.len(), 5);
+        let state = crate::listing::latest_state(&latest);
+        assert_eq!(state, crate::listing::latest_state(&all));
+        assert_eq!(state.get("gpt-a"), Some(&(Listed, nz(8192))));
+        assert_eq!(state.get("gpt-b"), Some(&(Delisted, nz(2048))));
+        let want_a = ListingRecord {
+            entry: cat_entry("gpt-a", Listed, 8192, 50),
+            reason: REASON_LISTED.to_owned(),
+        };
+        let want_b = ListingRecord {
+            entry: cat_entry("gpt-b", Delisted, 2048, 150),
+            reason: REASON_DELISTED.to_owned(),
+        };
+        assert!(latest.contains(&want_a));
+        assert!(latest.contains(&want_b));
+        let want_other = ListingRecord {
+            entry: other_row,
+            reason: REASON_DELISTED.to_owned(),
+        };
+        let other_latest = store.latest_listing_records(&other).await?;
+        assert_eq!(other_latest, [want_other]);
+        let none = ChannelId("none".into());
+        let none_latest = store.latest_listing_records(&none).await?;
+        assert_eq!(none_latest, Vec::new());
+        let empty = ChannelId(String::new());
+        let l_empty = store.latest_listing_records(&empty).await;
+        assert!(matches!(l_empty, Err(StoreError::Empty)));
+        let r_empty = store.listing_records(&empty).await;
+        assert!(matches!(r_empty, Err(StoreError::Empty)));
+        let nul = ChannelId("a\0b".into());
+        let l_nul = store.latest_listing_records(&nul).await;
+        assert!(matches!(l_nul, Err(StoreError::Nul)));
+        let r_nul = store.listing_records(&nul).await;
+        assert!(matches!(r_nul, Err(StoreError::Nul)));
+        let plan = qplan(&store, &["gpt-c"], &[], 400).await?;
+        assert_eq!(plan.changes, [chg("gpt-a", Delisted, 8192)]);
+        assert_eq!(plan.skipped, Vec::new());
         Ok(())
     })
 }

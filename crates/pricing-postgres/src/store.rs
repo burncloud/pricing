@@ -146,6 +146,11 @@ const SELECT_LISTING: &str = concat!(
     "SELECT channel, model, action, reason, max_output_tokens, acted_at ",
     "FROM listing_records WHERE channel = $1 ORDER BY id",
 );
+const SELECT_LATEST_LISTING: &str = concat!(
+    "SELECT DISTINCT ON (model) channel, model, action, reason, ",
+    "max_output_tokens, acted_at FROM listing_records ",
+    "WHERE channel = $1 ORDER BY model, id DESC",
+);
 
 /// 渠道售价系数版本。
 ///
@@ -748,6 +753,19 @@ impl PostgresPriceVersions {
     ) -> Result<Vec<ListingRecord>, StoreError> {
         texts(&[&channel.0])?;
         let rows = sqlx::query(SELECT_LISTING)
+            .bind(channel.0.as_str())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(database)?;
+        rows.iter().map(read_listing).collect()
+    }
+
+    pub(crate) async fn latest_listing_records(
+        &self,
+        channel: &ChannelId,
+    ) -> Result<Vec<ListingRecord>, StoreError> {
+        texts(&[&channel.0])?;
+        let rows = sqlx::query(SELECT_LATEST_LISTING)
             .bind(channel.0.as_str())
             .fetch_all(&self.pool)
             .await
