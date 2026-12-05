@@ -448,7 +448,11 @@ impl PostgresPriceVersions {
             .ok_or_else(missing)
     }
 
-    /// 列出 `at` 时刻（含）该渠道每个模型当时生效的售价，每个模型取 `effective_at <= at` 中最晚的一条，按模型名升序排列（由 SQL 的 `COLLATE "C"` 保证，与 UTF-8 字节序比较一致），与同一 `at` 的 [`Self::selling_at`] 对每个模型的结果一致；只读生效表，候选不出现；该渠道没有任何生效价返回空列表。
+    /// 列出 `at` 时刻（含）该渠道每个模型当时生效的售价，每个模型取 `effective_at <= at` 中最晚的一条，
+    /// 按模型名升序排列（SQL `COLLATE "C"` 按数据库服务端编码的字节排序；与 Rust `str::cmp`
+    /// 的 UTF-8 字节序一致，以数据库编码为 UTF-8 为前提，本存储层按 UTF-8 使用），
+    /// 与同一 `at` 的 [`Self::selling_at`] 对每个模型的结果一致；只读生效表，候选不出现；
+    /// 该渠道没有任何生效价返回空列表。
     ///
     /// # Errors
     ///
