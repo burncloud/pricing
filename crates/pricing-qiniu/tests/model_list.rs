@@ -194,7 +194,10 @@ fn parse_rejects_unknown_fields_and_invalid_inputs() {
     for (body, name) in [
         (r#"{"object":"list","data":[],"extra":1}"#, "extra"),
         (extra_item.as_str(), "extra"),
-        (r#"{"object":"list","data":[],"ex`tra`field":1}"#, "ex`tra`field"),
+        (
+            r#"{"object":"list","data":[],"ex`tra`field":1}"#,
+            "ex`tra`field",
+        ),
         (backtick_item.as_str(), "`bad`f"),
     ] {
         assert_parse_err(body, UnknownField { name: name.into() });
