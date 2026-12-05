@@ -155,11 +155,7 @@ fn table_ambiguous_unknown_and_empty_officials() {
             "gpt-4o",
             unknown("other", "gpt-4o", "openai", "none"),
         ),
-        (
-            "alt",
-            "shared",
-            unknown("alt", "shared", "openai", "none"),
-        ),
+        ("alt", "shared", unknown("alt", "shared", "openai", "none")),
         (
             "qiniu",
             "gpt-4o",

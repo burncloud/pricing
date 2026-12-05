@@ -81,7 +81,10 @@ impl MappingOutcome {
     /// 返回是否映射成功；`T-0012-8` 侧可将其对应到 `pricing_guard::MappingStatus::Mapped` /
     /// `Failed`。
     #[must_use]
-    #[allow(clippy::match_like_matches_macro, reason = "保持对本 crate 变体穷尽，新增变体时提醒")]
+    #[allow(
+        clippy::match_like_matches_macro,
+        reason = "保持对本 crate 变体穷尽，新增变体时提醒"
+    )]
     pub const fn is_mapped(&self) -> bool {
         match self {
             Self::Mapped { .. } => true,

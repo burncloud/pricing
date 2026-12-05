@@ -165,7 +165,11 @@ impl MappingTable {
                 MappingOutcome::Mapped { official, rule } => {
                     mapped.push(MappedEntry::new(name.clone(), official, rule));
                 }
-                MappingOutcome::Unmapped { channel, channel_model, reason } => {
+                MappingOutcome::Unmapped {
+                    channel,
+                    channel_model,
+                    reason,
+                } => {
                     unmapped.push(UnmappedEntry::new(channel, channel_model, reason));
                 }
             }
