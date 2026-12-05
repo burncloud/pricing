@@ -429,55 +429,7 @@ fn official_versions_follow_time_and_reject_mutation() {
                 .concat(),
             )
             .await,
-            concat!(
-                "1,official|2,discount|3,selling|4,selling_candidates|",
-                "5,channel_sale_coefficients|6,discount_reserved_id|",
-                "7,pending_confirmations|8,listing_records|",
-                "9,pending_candidate_unique|10,pending_auto_promotions",
-            )
-        );
-        let idx_def = scalar(
-            store.pool(),
-            concat!(
-                "SELECT indexdef FROM pg_indexes ",
-                "WHERE schemaname = current_schema() ",
-                "AND tablename = 'pending_confirmations' ",
-                "AND indexname = 'pending_confirmations_candidate_key'",
-            ),
-        )
-        .await;
-        assert!(idx_def.contains("UNIQUE INDEX"), "{idx_def}");
-        assert!(
-            idx_def.contains("WHERE (candidate_at IS NOT NULL)"),
-            "{idx_def}"
-        );
-        assert_eq!(
-            columns(store.pool(), "pending_auto_promotions").await,
-            "candidate_at,channel,check_id,id,model,pending_id,promoted_at,selling_version_id"
-        );
-        assert_eq!(
-            data_types(store.pool(), "pending_auto_promotions").await,
-            "bigint,text"
-        );
-        let audit_triggers = scalar(
-            store.pool(),
-            concat!(
-                "SELECT t.tgname FROM pg_trigger t ",
-                "JOIN pg_class c ON c.oid = t.tgrelid ",
-                "JOIN pg_namespace n ON n.oid = c.relnamespace ",
-                "WHERE n.nspname = current_schema() ",
-                "AND c.relname = 'pending_auto_promotions' ",
-                "AND NOT t.tgisinternal ORDER BY t.tgname",
-            ),
-        )
-        .await;
-        assert_eq!(
-            audit_triggers,
-            concat!(
-                "pending_auto_promotions_reject_delete|",
-                "pending_auto_promotions_reject_truncate|",
-                "pending_auto_promotions_reject_update",
-            )
+            "1,official|2,discount|3,selling|4,selling_candidates|5,channel_sale_coefficients|6,discount_reserved_id|7,pending_confirmations|8,listing_records|9,pending_candidate_unique|10,pending_auto_promotions"
         );
         assert_eq!(
             columns(store.pool(), "official_price_versions").await,
@@ -3839,11 +3791,58 @@ async fn audit_rows(pool: &sqlx::PgPool) -> Result<Vec<AuditRow>, sqlx::Error> {
     .await
 }
 
+async fn assert_pending_audit_schema(pool: &sqlx::PgPool) {
+    let idx_def = scalar(
+        pool,
+        concat!(
+            "SELECT indexdef FROM pg_indexes ",
+            "WHERE schemaname = current_schema() ",
+            "AND tablename = 'pending_confirmations' ",
+            "AND indexname = 'pending_confirmations_candidate_key'",
+        ),
+    )
+    .await;
+    assert!(idx_def.contains("UNIQUE INDEX"), "{idx_def}");
+    assert!(
+        idx_def.contains("WHERE (candidate_at IS NOT NULL)"),
+        "{idx_def}"
+    );
+    assert_eq!(
+        columns(pool, "pending_auto_promotions").await,
+        "candidate_at,channel,check_id,id,model,pending_id,promoted_at,selling_version_id"
+    );
+    assert_eq!(
+        data_types(pool, "pending_auto_promotions").await,
+        "bigint,text"
+    );
+    let audit_triggers = scalar(
+        pool,
+        concat!(
+            "SELECT t.tgname FROM pg_trigger t ",
+            "JOIN pg_class c ON c.oid = t.tgrelid ",
+            "JOIN pg_namespace n ON n.oid = c.relnamespace ",
+            "WHERE n.nspname = current_schema() ",
+            "AND c.relname = 'pending_auto_promotions' ",
+            "AND NOT t.tgisinternal ORDER BY t.tgname",
+        ),
+    )
+    .await;
+    assert_eq!(
+        audit_triggers,
+        concat!(
+            "pending_auto_promotions_reject_delete|",
+            "pending_auto_promotions_reject_truncate|",
+            "pending_auto_promotions_reject_update",
+        )
+    );
+}
+
 #[test]
 fn pending_confirmations_unique_index_guards_candidates_only() -> TestResult {
     run_pg(async {
         let store = fresh_store().await?;
         let pool = store.pool();
+        assert_pending_audit_schema(pool).await;
         insert_raw_pending(pool, "p-1", "qiniu", "gpt-4o-mini", Some(200)).await?;
         let dup = insert_raw_pending(pool, "p-2", "qiniu", "gpt-4o-mini", Some(200)).await;
         let Err(sqlx::Error::Database(db)) = dup else {
