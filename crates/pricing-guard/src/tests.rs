@@ -474,13 +474,13 @@ fn table_u128_overflow_boundaries_and_reason_mapping() {
 
 #[test]
 fn block_reason_codes_are_stable() {
-    let t50 = ChangeThreshold::default();
+    let (t50, t10k) = (ChangeThreshold::default(), pct(10_000));
     let (inp, cad, out) = (PriceKind::Input, PriceKind::CachedInput, PriceKind::Output);
-    let overflow = BlockReason::PriceChangeOverflow {
-        kind: inp,
+    let overflow = |kind| BlockReason::PriceChangeOverflow {
+        kind,
         previous: u64::MAX,
         current: 1,
-        threshold: pct(10_000),
+        threshold: t10k,
     };
     let cases = [
         (BlockReason::FetchFailed, "fetch_failed"),
@@ -493,11 +493,27 @@ fn block_reason_codes_are_stable() {
             cm(inp, Currency::Cny, Currency::Usd),
             "currency_mismatch:input",
         ),
+        (
+            cm(cad, Currency::Cny, Currency::Usd),
+            "currency_mismatch:cached_input",
+        ),
+        (
+            cm(out, Currency::Cny, Currency::Usd),
+            "currency_mismatch:output",
+        ),
+        (zprev(inp, 50), "zero_previous_price:input"),
         (zprev(cad, 50), "zero_previous_price:cached_input"),
+        (zprev(out, 50), "zero_previous_price:output"),
+        (chg(inp, 100, 200, t50), "price_change:input"),
+        (chg(cad, 100, 200, t50), "price_change:cached_input"),
         (chg(out, 100, 200, t50), "price_change:output"),
-        (overflow, "price_change_overflow:input"),
+        (overflow(inp), "price_change_overflow:input"),
+        (overflow(cad), "price_change_overflow:cached_input"),
+        (overflow(out), "price_change_overflow:output"),
     ];
     for (reason, expected) in cases {
         assert_eq!(reason.code(), expected);
+        assert_eq!(reason.to_string(), expected);
+        assert!(!expected.contains(','));
     }
 }

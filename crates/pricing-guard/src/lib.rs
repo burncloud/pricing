@@ -234,21 +234,29 @@ pub enum BlockReason {
     },
 }
 
-impl BlockReason {
-    /// 返回稳定的文字编码，用于结构化日志与待确认队列：`fetch_failed`、`mapping_failed`、`missing_price`，以及带单价类别的 `zero_price:<类别>`、`currency_mismatch:<类别>`、`zero_previous_price:<类别>`、`price_change:<类别>`、`price_change_overflow:<类别>`；类别为 `input`、`cached_input`、`output`。
-    #[must_use]
-    pub fn code(&self) -> String {
+impl std::fmt::Display for BlockReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (prefix, kind) = match *self {
-            Self::FetchFailed => return "fetch_failed".to_owned(),
-            Self::MappingFailed => return "mapping_failed".to_owned(),
-            Self::MissingPrice => return "missing_price".to_owned(),
+            Self::FetchFailed => return f.write_str("fetch_failed"),
+            Self::MappingFailed => return f.write_str("mapping_failed"),
+            Self::MissingPrice => return f.write_str("missing_price"),
             Self::ZeroPrice { kind } => ("zero_price", kind),
             Self::CurrencyMismatch { kind, .. } => ("currency_mismatch", kind),
             Self::ZeroPreviousPrice { kind, .. } => ("zero_previous_price", kind),
             Self::PriceChange { kind, .. } => ("price_change", kind),
             Self::PriceChangeOverflow { kind, .. } => ("price_change_overflow", kind),
         };
-        format!("{prefix}:{}", kind.label())
+        write!(f, "{prefix}:{}", kind.label())
+    }
+}
+
+impl BlockReason {
+    /// 返回稳定的文字编码，用于结构化日志与待确认队列：`fetch_failed`、`mapping_failed`、`missing_price`，以及带单价类别的 `zero_price:<类别>`、`currency_mismatch:<类别>`、`zero_previous_price:<类别>`、`price_change:<类别>`、`price_change_overflow:<类别>`；类别为 `input`、`cached_input`、`output`。
+    ///
+    /// 编码不得含逗号（待确认队列用逗号拼接存储再还原）；`Display` 给出同样的文字且不分配。
+    #[must_use]
+    pub fn code(&self) -> String {
+        self.to_string()
     }
 }
 

@@ -6,7 +6,7 @@ use billing::model::SellingPriceVersion;
 use kernel::model::{ChannelId, ModelId, UnixMillis};
 use pricing_guard::{BlockReason, ChangeThreshold, FetchStatus, GuardInput, MappingStatus};
 
-use crate::{PostgresPriceVersions, PromoteError, PromoteOutcome};
+use crate::{PostgresPriceVersions, PromoteError, PromoteOutcome, StoreError};
 
 pub use crate::store::PendingConfirmation;
 
@@ -72,19 +72,37 @@ pub trait AlertSink: Send + Sync {
     fn alert(&self, entry: &PendingConfirmation);
 }
 
-/// 把入队记录格式化成一行可检索的结构化日志：键值对、固定键序、字符串值用 Debug 引号转义，没有候选时 `candidate_at=none`。
+fn logfmt_value(value: &str) -> String {
+    let mut out = String::new();
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// 字符串值按 logfmt 转义（引号、反斜线、换行、回车、制表和其他控制字符），所以一条记录永远是一行；键值对、固定键序，没有候选时 `candidate_at=none`。
 #[must_use]
 pub fn format_alert(entry: &PendingConfirmation) -> String {
     let candidate = entry
         .candidate_at
         .map_or_else(|| "none".to_owned(), |at| at.0.to_string());
-    let id = &entry.id;
-    let channel = &entry.channel.0;
-    let model = &entry.model.0;
+    let id = logfmt_value(&entry.id);
+    let channel = logfmt_value(&entry.channel.0);
+    let model = logfmt_value(&entry.model.0);
     let at = entry.created_at.0;
-    let reasons = entry.reasons.join(",");
+    let reasons = logfmt_value(&entry.reasons.join(","));
     format!(
-        "event=\"price_confirmation_pending\" id={id:?} channel={channel:?} model={model:?} at={at} candidate_at={candidate} reasons={reasons:?}"
+        "event=\"price_confirmation_pending\" id={id} channel={channel} model={model} at={at} candidate_at={candidate} reasons={reasons}"
     )
 }
 
@@ -129,6 +147,11 @@ impl PostgresPriceVersions {
     ///
     /// 告警只在待确认记录成功写入数据库之后才调用 `sink.alert`；入队失败时返回错误且不写告警。
     ///
+    /// 幂等与去重：
+    /// - 带候选时刻的入队以 `(channel, model, candidate_at)` 去重：若队列里已有同一候选的待确认记录且 `id != check.id`，直接返回该已有记录，不写新记录、不重复调用 `sink.alert`；此去重采用先查后写（单写者假设，没有唯一索引、也没有迁移，不防并发重复）；
+    /// - `candidate_at` 为 `None` 的入队（抓取失败、映射失败、缺价）不去重；
+    /// - 同一候选若已转为生效售价（`effective_at == check.at`），再次检查直接返回已生效的那一条 [`ReviewOutcome::Promoted`]，不报错、不入队；若候选 ID 已被其他生效时刻占用，则保留原错误。
+    ///
     /// # Errors
     ///
     /// 重复 `check.id` 返回 [`PromoteError::Store`]（内含 `StoreError::DuplicateId`）且不写告警；空字符串、含 `NUL`、时刻越界或数据库失败同样返回 [`PromoteError::Store`]。
@@ -159,7 +182,29 @@ impl PostgresPriceVersions {
                 );
                 self.enqueue(check, None, &reasons, sink).await
             }
+            Err(PromoteError::Store(PriceVersionError::Rejected(
+                PriceVersionRejection::DuplicateEffectiveAt,
+            ))) => {
+                let rej = PriceVersionRejection::DuplicateEffectiveAt;
+                let err = PromoteError::Store(PriceVersionError::Rejected(rej));
+                self.already_promoted(check, err).await
+            }
+            Err(PromoteError::Store(PriceVersionError::Storage(StoreError::DuplicateId))) => {
+                let err = PriceVersionError::Storage(StoreError::DuplicateId);
+                self.already_promoted(check, PromoteError::Store(err)).await
+            }
             Err(error) => Err(error),
+        }
+    }
+
+    async fn already_promoted(
+        &self,
+        check: &CandidateCheck,
+        error: PromoteError,
+    ) -> Result<ReviewOutcome, PromoteError> {
+        match self.selling_at(&check.channel, &check.model, check.at).await {
+            Ok(row) if row.effective_at == check.at => Ok(ReviewOutcome::Promoted(row)),
+            _ => Err(error),
         }
     }
 
@@ -170,6 +215,17 @@ impl PostgresPriceVersions {
         reasons: &[BlockReason],
         sink: &impl AlertSink,
     ) -> Result<ReviewOutcome, PromoteError> {
+        if let Some(at) = candidate_at {
+            let existing = self
+                .pending_for_candidate(&check.channel, &check.model, at)
+                .await
+                .map_err(PromoteError::Store)?;
+            if let Some(found) = existing {
+                if found.id != check.id {
+                    return Ok(ReviewOutcome::Queued(found));
+                }
+            }
+        }
         let entry = PendingConfirmation {
             id: check.id.clone(),
             channel: check.channel.clone(),
