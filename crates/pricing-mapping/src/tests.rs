@@ -225,6 +225,20 @@ fn ambiguous_candidates_requires_two_distinct_and_normalizes() {
 }
 
 #[test]
+fn ambiguous_candidates_into_vec_and_into_iter_preserve_order_and_dedup() {
+    let g4o = off("openai", "gpt-4o");
+    let g4 = off("openai", "gpt-4");
+    let cl = off("anthropic", "claude");
+    let raw = [g4o.clone(), cl.clone(), g4o.clone(), g4.clone()];
+    let candidates = AmbiguousCandidates::new(raw).expect("three");
+    let expected = candidates.as_slice().to_vec();
+    assert_eq!(expected, vec![cl, g4, g4o]);
+    assert_eq!(candidates.clone().into_vec(), expected);
+    let iter: std::vec::IntoIter<OfficialModel> = candidates.into_iter();
+    assert_eq!(iter.collect::<Vec<_>>(), expected);
+}
+
+#[test]
 fn unmapped_entry_converts_into_unmapped_outcome() {
     let two = [off("openai", "gpt-4o"), off("anthropic", "claude")];
     let candidates = AmbiguousCandidates::new(two).expect("two");
