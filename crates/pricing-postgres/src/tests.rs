@@ -4300,89 +4300,253 @@ fn selling_and_candidate_rows_keep_cost_apart_from_selling() -> TestResult {
     })
 }
 
+const MIG_0011: &str = include_str!("../migrations/0011_selling_cost.sql");
+const INSERT_OLD_SELLING: &str = concat!(
+    "INSERT INTO {table} (id, channel, model, input_currency, input_minor, ",
+    "cached_input_currency, cached_input_minor, output_currency, output_minor, ",
+    "effective_at, official, discount) VALUES ",
+    "($1, 'qiniu', 'gpt-4o-mini', 'USD', 1, 'USD', 1, 'USD', 1, $2, $3, $4)",
+);
+const COST_AFTER_0011: &str = concat!(
+    "SELECT id || ':' || cost_currency || ',' || cost_input_minor || ',' || ",
+    "cost_cached_input_minor || ',' || cost_output_minor FROM {table} ORDER BY id",
+);
+const SELLING_SNAPSHOT: &str = concat!(
+    "SELECT id || ',' || channel || ',' || model || ',' || ",
+    "input_currency || ',' || input_minor || ',' || ",
+    "cached_input_currency || ',' || cached_input_minor || ',' || ",
+    "output_currency || ',' || output_minor || ',' || ",
+    "effective_at || ',' || official || ',' || discount FROM {table} ORDER BY id",
+);
+const REJECT_TRIGGERS: &str = concat!(
+    "SELECT tgname::text || ':' || tgenabled::text FROM pg_trigger ",
+    "WHERE tgrelid IN ('selling_price_versions'::regclass, ",
+    "'selling_candidate_versions'::regclass) ",
+    "AND tgname LIKE '%reject_update' ORDER BY tgname",
+);
+
+async fn seed_official_and_discount(store: &PostgresPriceVersions) -> TestResult {
+    let off = official("o-100", 100, prices(Currency::Usd, 1_000, 101, 4_001));
+    pv_ok(store.insert_official(off).await)?;
+    pv_ok(
+        store
+            .insert_discount(discount("d-9", DiscountScope::Channel, 100, 9))
+            .await,
+    )?;
+    Ok(())
+}
+
+async fn rewind_selling_cost(pool: &sqlx::PgPool) -> TestResult {
+    for table in ["selling_price_versions", "selling_candidate_versions"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} DROP COLUMN cost_currency, DROP COLUMN cost_input_minor, DROP COLUMN cost_cached_input_minor, DROP COLUMN cost_output_minor"
+        )))
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn insert_pre_0011_row(
+    pool: &sqlx::PgPool,
+    table: &str,
+    row: (&str, i64, &str, &str),
+) -> TestResult {
+    sqlx::query(sqlx::AssertSqlSafe(
+        INSERT_OLD_SELLING.replace("{table}", table),
+    ))
+    .bind(row.0)
+    .bind(row.1)
+    .bind(row.2)
+    .bind(row.3)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+fn selling_snapshot(table: &str) -> String {
+    SELLING_SNAPSHOT.replace("{table}", table)
+}
+
+fn missing_source_sql(table: &str, kind: &str) -> String {
+    let (source, column, skip) = match kind {
+        "official" => ("official_price_versions", "s.official", ""),
+        "discount" => (
+            "discount_versions",
+            "s.discount",
+            " AND s.discount <> 'pricing:no-discount'",
+        ),
+        other => panic!("{other}"),
+    };
+    format!(
+        "SELECT s.id FROM {table} s WHERE NOT EXISTS (SELECT 1 FROM {source} t WHERE t.id = {column}){skip} ORDER BY s.id"
+    )
+}
+
+struct Pre0011Row {
+    table: &'static str,
+    id: &'static str,
+    at: i64,
+    official: &'static str,
+    discount: &'static str,
+}
+
+const fn pre_row(
+    table: &'static str,
+    id: &'static str,
+    at: i64,
+    official: &'static str,
+    discount: &'static str,
+) -> Pre0011Row {
+    Pre0011Row {
+        table,
+        id,
+        at,
+        official,
+        discount,
+    }
+}
+
+async fn drop_migration_0011(pool: &sqlx::PgPool) -> TestResult {
+    sqlx::query("DELETE FROM _pricing_sqlx_migrations WHERE version = 11")
+        .execute(pool)
+        .await?;
+    rewind_selling_cost(pool).await
+}
+
+async fn migration_0011_rejects_missing_source(
+    orphan: Pre0011Row,
+    kind: &str,
+    extras: &[Pre0011Row],
+) -> TestResult {
+    let broken = fresh_store().await?;
+    let pool = broken.pool();
+    seed_official_and_discount(&broken).await?;
+    drop_migration_0011(pool).await?;
+    insert_pre_0011_row(
+        pool,
+        orphan.table,
+        (orphan.id, orphan.at, orphan.official, orphan.discount),
+    )
+    .await?;
+    for row in extras {
+        insert_pre_0011_row(
+            pool,
+            row.table,
+            (row.id, row.at, row.official, row.discount),
+        )
+        .await?;
+    }
+    assert_eq!(
+        scalar(pool, &missing_source_sql(orphan.table, kind)).await,
+        orphan.id
+    );
+    let before_sold = scalar(pool, &selling_snapshot("selling_price_versions")).await;
+    let before_cand = scalar(pool, &selling_snapshot("selling_candidate_versions")).await;
+    let Err(StoreError::Migrate(error)) = broken.migrate().await else {
+        panic!("expected a failed migration");
+    };
+    let sqlx::migrate::MigrateError::ExecuteMigration(sqlx::Error::Database(db), 11) = *error
+    else {
+        panic!("expected migration 11 to fail in the database, got {error:?}");
+    };
+    assert_eq!(db.code().as_deref(), Some("23502"));
+    assert_eq!(
+        scalar(
+            pool,
+            "SELECT max(version)::text FROM _pricing_sqlx_migrations"
+        )
+        .await,
+        "10"
+    );
+    let added = concat!(
+        "SELECT count(*)::text FROM information_schema.columns ",
+        "WHERE table_schema = current_schema() AND starts_with(column_name, 'cost_')",
+    );
+    assert_eq!(scalar(pool, added).await, "0");
+    assert_eq!(
+        scalar(pool, REJECT_TRIGGERS).await,
+        "selling_candidate_versions_reject_update:O|selling_price_versions_reject_update:O"
+    );
+    assert_eq!(
+        scalar(pool, &selling_snapshot("selling_price_versions")).await,
+        before_sold
+    );
+    assert_eq!(
+        scalar(pool, &selling_snapshot("selling_candidate_versions")).await,
+        before_cand
+    );
+    Ok(())
+}
+
 #[test]
 fn migration_0011_backfills_cost_from_official_and_discount() -> TestResult {
-    const MIG_0011: &str = include_str!("../migrations/0011_selling_cost.sql");
-    const INSERT_OLD: &str = concat!(
-        "INSERT INTO {table} (id, channel, model, input_currency, input_minor, ",
-        "cached_input_currency, cached_input_minor, output_currency, output_minor, ",
-        "effective_at, official, discount) VALUES ",
-        "($1, 'qiniu', 'gpt-4o-mini', 'USD', 1, 'USD', 1, 'USD', 1, $2, $3, $4)",
-    );
-    const COST: &str = concat!(
-        "SELECT id || ':' || cost_currency || ',' || cost_input_minor || ',' || ",
-        "cost_cached_input_minor || ',' || cost_output_minor FROM {table} ORDER BY id",
-    );
-
-    async fn rewind(pool: &sqlx::PgPool) -> TestResult {
-        for table in ["selling_price_versions", "selling_candidate_versions"] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "ALTER TABLE {table} DROP COLUMN cost_currency, DROP COLUMN cost_input_minor, DROP COLUMN cost_cached_input_minor, DROP COLUMN cost_output_minor"
-            )))
-            .execute(pool)
-            .await?;
-        }
-        Ok(())
-    }
-
-    async fn old_row(pool: &sqlx::PgPool, table: &str, row: (&str, i64, &str, &str)) -> TestResult {
-        sqlx::query(sqlx::AssertSqlSafe(INSERT_OLD.replace("{table}", table)))
-            .bind(row.0)
-            .bind(row.1)
-            .bind(row.2)
-            .bind(row.3)
-            .execute(pool)
-            .await?;
-        Ok(())
-    }
-
     run_pg(async {
         let store = fresh_store().await?;
         let pool = store.pool();
-        let off = official("o-100", 100, prices(Currency::Usd, 1_000, 101, 4_001));
-        pv_ok(store.insert_official(off).await)?;
-        pv_ok(
-            store
-                .insert_discount(discount("d-9", DiscountScope::Channel, 100, 9))
-                .await,
-        )?;
-        rewind(pool).await?;
-        old_row(pool, "selling_price_versions", ("s-1", 100, "o-100", "d-9")).await?;
-        old_row(
+        seed_official_and_discount(&store).await?;
+        rewind_selling_cost(pool).await?;
+        insert_pre_0011_row(pool, "selling_price_versions", ("s-1", 100, "o-100", "d-9")).await?;
+        insert_pre_0011_row(
             pool,
             "selling_price_versions",
             ("s-2", 200, "o-100", NO_DISCOUNT_VERSION_ID),
         )
         .await?;
-        old_row(
+        insert_pre_0011_row(
             pool,
             "selling_candidate_versions",
             ("c-1", 100, "o-100", "d-9"),
         )
         .await?;
         sqlx::raw_sql(MIG_0011).execute(pool).await?;
-        let sold = scalar(pool, &COST.replace("{table}", "selling_price_versions")).await;
+        let sold = scalar(
+            pool,
+            &COST_AFTER_0011.replace("{table}", "selling_price_versions"),
+        )
+        .await;
         assert_eq!(sold, "s-1:USD,900,91,3601|s-2:USD,1000,101,4001");
-        let cands = scalar(pool, &COST.replace("{table}", "selling_candidate_versions")).await;
+        let cands = scalar(
+            pool,
+            &COST_AFTER_0011.replace("{table}", "selling_candidate_versions"),
+        )
+        .await;
         assert_eq!(cands, "c-1:USD,900,91,3601");
         let update = sqlx::query("UPDATE selling_price_versions SET cost_input_minor = 1")
             .execute(pool)
             .await;
         assert!(update.is_err(), "update trigger must be back on");
 
-        let orphan = fresh_store().await?;
-        rewind(orphan.pool()).await?;
-        old_row(
-            orphan.pool(),
-            "selling_price_versions",
-            ("s-x", 100, "o-missing", "d-9"),
+        migration_0011_rejects_missing_source(
+            pre_row("selling_price_versions", "s-x", 100, "o-missing", "d-9"),
+            "official",
+            &[],
         )
         .await?;
-        let failed = sqlx::raw_sql(MIG_0011).execute(orphan.pool()).await;
-        let Err(sqlx::Error::Database(db)) = failed else {
-            panic!("expected NOT NULL failure, got {failed:?}");
-        };
-        assert_eq!(db.code().as_deref(), Some("23502"));
+        migration_0011_rejects_missing_source(
+            pre_row("selling_price_versions", "s-y", 100, "o-100", "d-missing"),
+            "discount",
+            &[pre_row(
+                "selling_price_versions",
+                "s-ok",
+                200,
+                "o-100",
+                NO_DISCOUNT_VERSION_ID,
+            )],
+        )
+        .await?;
+        migration_0011_rejects_missing_source(
+            pre_row("selling_candidate_versions", "c-x", 100, "o-missing", "d-9"),
+            "official",
+            &[pre_row(
+                "selling_price_versions",
+                "s-ok",
+                100,
+                "o-100",
+                "d-9",
+            )],
+        )
+        .await?;
         Ok(())
     })
 }
