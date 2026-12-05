@@ -572,6 +572,7 @@ fn live_qiniu_model_list_maps_and_classifies() -> TestResult {
     let mapped_batch = map_offered_models(&table, &list);
     let total = list.len();
     let offered = list.offered_ids().len();
+    assert!(offered > 0, "total={total} offered={offered}");
     let mapped = mapped_batch.mapped.len();
     let unmapped = mapped_batch.unmapped.len();
     assert_eq!(mapped + unmapped, offered);
