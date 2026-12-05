@@ -36,6 +36,21 @@ impl AmbiguousCandidates {
     pub fn as_slice(&self) -> &[OfficialModel] {
         &self.0
     }
+
+    /// 消耗自身并返回去重、按 `(platform, model)` 排序后的候选列表（长度至少为 2）。
+    #[must_use]
+    pub fn into_vec(self) -> Vec<OfficialModel> {
+        self.0
+    }
+}
+
+impl IntoIterator for AmbiguousCandidates {
+    type Item = OfficialModel;
+    type IntoIter = std::vec::IntoIter<OfficialModel>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
 }
 
 /// 渠道模型名映射失败的原因，三种原因互斥。
