@@ -2896,6 +2896,12 @@ fn selling_snapshot_maps_unreadable_inputs_to_no_price() -> TestResult {
 fn selling_table_lists_the_latest_effective_price_per_model_in_byte_order() -> TestResult {
     run_pg(async {
         let store = fresh_store().await?;
+        for sql in [
+            "CREATE COLLATION en_us (provider = icu, locale = 'en-US')",
+            "ALTER TABLE selling_price_versions ALTER COLUMN model TYPE TEXT COLLATE en_us",
+        ] {
+            sqlx::query(sql).execute(store.pool()).await?;
+        }
         let p1 = prices(Currency::Usd, 1_000_000_000, 200_000_000, 4_000_000_000);
         let p2 = prices(Currency::Usd, 800_000_000, 160_000_000, 3_200_000_000);
         let p3 = prices(Currency::Usd, 400_000_000, 80_000_000, 1_600_000_000);
@@ -2910,6 +2916,17 @@ fn selling_table_lists_the_latest_effective_price_per_model_in_byte_order() -> T
         let (u250, u300) = (UnixMillis(250), UnixMillis(300));
         let t250 = pv_ok(store.selling_table_at(&q, u250).await)?;
         assert_eq!(t250, [z1.clone(), a1.clone(), b2.clone()]);
+        let raw_sql = concat!(
+            "SELECT DISTINCT ON (model) model FROM selling_price_versions ",
+            "WHERE channel = $1 AND effective_at <= $2 ",
+            "ORDER BY model, effective_at DESC",
+        );
+        let raw_order: Vec<String> = sqlx::query_scalar(raw_sql)
+            .bind("qiniu")
+            .bind(250_i64)
+            .fetch_all(store.pool())
+            .await?;
+        assert_eq!(raw_order, ["gpt-a", "gpt-b", "Zeta"]);
         let t200 = pv_ok(store.selling_table_at(&q, UnixMillis(200)).await)?;
         assert_eq!(t200, [a1.clone(), b2]);
         let t100 = pv_ok(store.selling_table_at(&q, UnixMillis(100)).await)?;

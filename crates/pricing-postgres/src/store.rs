@@ -92,11 +92,11 @@ const SELECT_SELLING: &str = concat!(
     "ORDER BY effective_at DESC LIMIT 1",
 );
 const SELECT_SELLING_TABLE: &str = concat!(
-    "SELECT DISTINCT ON (model) id, channel, model, input_currency, input_minor, ",
+    "SELECT DISTINCT ON (model COLLATE \"C\") id, channel, model, input_currency, input_minor, ",
     "cached_input_currency, cached_input_minor, output_currency, output_minor, ",
     "effective_at, official, discount FROM selling_price_versions ",
     "WHERE channel = $1 AND effective_at <= $2 ",
-    "ORDER BY model, effective_at DESC",
+    "ORDER BY model COLLATE \"C\", effective_at DESC",
 );
 const INSERT_CANDIDATE: &str = concat!(
     "INSERT INTO selling_candidate_versions (id, channel, model, input_currency, ",
@@ -448,7 +448,7 @@ impl PostgresPriceVersions {
             .ok_or_else(missing)
     }
 
-    /// 列出 `at` 时刻（含）该渠道每个模型当时生效的售价，每个模型取 `effective_at <= at` 中最晚的一条，按模型名的字节序（Rust 字符串比较）升序排列，与同一 `at` 的 [`Self::selling_at`] 对每个模型的结果一致；只读生效表，候选不出现；该渠道没有任何生效价返回空列表。
+    /// 列出 `at` 时刻（含）该渠道每个模型当时生效的售价，每个模型取 `effective_at <= at` 中最晚的一条，按模型名升序排列（由 SQL 的 `COLLATE "C"` 保证，与 UTF-8 字节序比较一致），与同一 `at` 的 [`Self::selling_at`] 对每个模型的结果一致；只读生效表，候选不出现；该渠道没有任何生效价返回空列表。
     ///
     /// # Errors
     ///
@@ -465,13 +465,10 @@ impl PostgresPriceVersions {
             .fetch_all(&self.pool)
             .await
             .map_err(storage)?;
-        let mut table = rows
-            .iter()
+        rows.iter()
             .map(read_selling)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(PriceVersionError::Storage)?;
-        table.sort_by(|a, b| a.model.0.cmp(&b.model.0));
-        Ok(table)
+            .map_err(PriceVersionError::Storage)
     }
 
     /// 插入一条候选售价版本。候选表与正式售价表隔离，结算路径的 [`Self::selling_at`] 不读取候选表。
