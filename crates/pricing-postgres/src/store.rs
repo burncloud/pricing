@@ -11,7 +11,7 @@ use kernel::model::{ChannelId, Currency, ModelId, Money, PlatformId, UnixMillis}
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::{Row, SqlSafeStr};
 
-use crate::calc::selling_prices;
+use crate::calc::{cost_prices, selling_prices};
 use crate::listing::{CatalogEntry, ListingAction, ListingRecord};
 use crate::{ProposeError, StoreError, MIGRATIONS_TABLE};
 
@@ -82,33 +82,38 @@ const SELECT_DISCOUNT: &str = concat!(
 const INSERT_SELLING: &str = concat!(
     "INSERT INTO selling_price_versions (id, channel, model, input_currency, ",
     "input_minor, cached_input_currency, cached_input_minor, output_currency, ",
-    "output_minor, effective_at, official, discount) ",
-    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    "output_minor, effective_at, official, discount, cost_currency, ",
+    "cost_input_minor, cost_cached_input_minor, cost_output_minor) ",
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
 );
 const SELECT_SELLING: &str = concat!(
     "SELECT id, channel, model, input_currency, input_minor, ",
     "cached_input_currency, cached_input_minor, output_currency, output_minor, ",
-    "effective_at, official, discount FROM selling_price_versions ",
+    "effective_at, official, discount, cost_currency, cost_input_minor, ",
+    "cost_cached_input_minor, cost_output_minor FROM selling_price_versions ",
     "WHERE channel = $1 AND model = $2 AND effective_at <= $3 ",
     "ORDER BY effective_at DESC LIMIT 1",
 );
 const SELECT_SELLING_TABLE: &str = concat!(
     "SELECT DISTINCT ON (model COLLATE \"C\") id, channel, model, input_currency, input_minor, ",
     "cached_input_currency, cached_input_minor, output_currency, output_minor, ",
-    "effective_at, official, discount FROM selling_price_versions ",
+    "effective_at, official, discount, cost_currency, cost_input_minor, ",
+    "cost_cached_input_minor, cost_output_minor FROM selling_price_versions ",
     "WHERE channel = $1 AND effective_at <= $2 ",
     "ORDER BY model COLLATE \"C\", effective_at DESC",
 );
 const INSERT_CANDIDATE: &str = concat!(
     "INSERT INTO selling_candidate_versions (id, channel, model, input_currency, ",
     "input_minor, cached_input_currency, cached_input_minor, output_currency, ",
-    "output_minor, effective_at, official, discount) ",
-    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    "output_minor, effective_at, official, discount, cost_currency, ",
+    "cost_input_minor, cost_cached_input_minor, cost_output_minor) ",
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
 );
 const SELECT_CANDIDATE: &str = concat!(
     "SELECT id, channel, model, input_currency, input_minor, ",
     "cached_input_currency, cached_input_minor, output_currency, output_minor, ",
-    "effective_at, official, discount FROM selling_candidate_versions ",
+    "effective_at, official, discount, cost_currency, cost_input_minor, ",
+    "cost_cached_input_minor, cost_output_minor FROM selling_candidate_versions ",
     "WHERE channel = $1 AND model = $2 AND effective_at <= $3 ",
     "ORDER BY effective_at DESC LIMIT 1",
 );
@@ -241,6 +246,8 @@ impl PostgresPriceVersions {
     ///
     /// 对已有 `pending_confirmations` 表的库执行迁移 0009（`pending_candidate_unique`）前，须先确认 `SELECT channel, model, candidate_at, count(*) FROM pending_confirmations WHERE candidate_at IS NOT NULL GROUP BY 1, 2, 3 HAVING count(*) > 1;` 返回空；若已有重复，迁移预检会报错中止且不会自动删改存量行，应先停下由人工决定如何处理后再迁移。
     ///
+    /// 迁移 0011（`selling_cost`）给 `selling_price_versions` 和 `selling_candidate_versions` 加进价列，存量行按所记官网价版本 × 折扣版本（`pricing:no-discount` 按 `1/1`）向上取整回填；执行前须先确认 `SELECT id FROM selling_price_versions s WHERE NOT EXISTS (SELECT 1 FROM official_price_versions o WHERE o.id = s.official);`（候选表同理）返回空，否则迁移会因 `NOT NULL` 失败且不改存量行。
+    ///
     /// # Errors
     ///
     /// 迁移失败时返回 [`StoreError::Migrate`]。
@@ -291,6 +298,11 @@ impl PostgresPriceVersions {
                 10,
                 "pending_auto_promotions",
                 include_str!("../migrations/0010_pending_auto_promotions.sql"),
+            ),
+            migration(
+                11,
+                "selling_cost",
+                include_str!("../migrations/0011_selling_cost.sql"),
             ),
         ]);
         migrator.dangerous_set_table_name(MIGRATIONS_TABLE);
@@ -507,6 +519,10 @@ impl PostgresPriceVersions {
             .bind(bound.effective_at)
             .bind(version.official.0.as_str())
             .bind(version.discount.0.as_str())
+            .bind(bound.cost.code)
+            .bind(bound.cost.input)
+            .bind(bound.cost.cached)
+            .bind(bound.cost.output)
             .execute(&self.pool)
             .await
             .map_err(|error| map_insert(error, CANDIDATE_ID, CANDIDATE_AT))?;
@@ -613,7 +629,7 @@ impl PostgresPriceVersions {
 
     /// 按 `at` 时刻的官网价、渠道售价系数与渠道折扣计算并写入一条候选售价版本。
     ///
-    /// 售价 = 官网 token 单价 × 渠道售价系数；进价 = 官网单价 × 渠道折扣；任一类售价低于进价时拒绝且不写入。
+    /// 售价 = 官网 token 单价 × 渠道售价系数；进价 = 官网单价 × 渠道折扣；任一类售价低于进价时拒绝且不写入。候选的 `cost` 写入进价，`selling` 写入售价。
     /// 系数取值顺序：先调用 [`Self::sale_coefficient_at`] 查该渠道在 `at` 时刻生效的系数版本；若无当时生效版本，则回退使用 `coefficient` 参数作为默认系数（例如七牛云传 `1/1`）。
     /// 折扣取值顺序：先查 `DiscountScope::Model(model)`，无当时生效版本再查 `DiscountScope::Channel`；两种范围均无生效折扣时按无折扣（`1/1`）计算进价，候选的 `discount` 字段写入 [`NO_DISCOUNT_VERSION_ID`]。
     /// 计算结果只写入 `selling_candidate_versions`，不写入 `selling_price_versions`，结算路径 [`Self::selling_at`] 不读取候选表；`official` 记录所用官网价版本 ID，`effective_at` 取 `at`。
@@ -644,12 +660,14 @@ impl PostgresPriceVersions {
             .resolve_discount(channel, model, at)
             .await
             .map_err(ProposeError::Store)?;
-        let prices = selling_prices(official.prices, resolved, discount_ratio)?;
+        let selling = selling_prices(official.prices, resolved, discount_ratio)?;
+        let cost = cost_prices(official.prices, discount_ratio)?;
         let candidate = SellingPriceVersion {
             id: candidate_id,
             channel: channel.clone(),
             model: model.clone(),
-            prices,
+            cost,
+            selling,
             effective_at: at,
             official: official.id,
             discount: discount_id,
@@ -891,6 +909,11 @@ struct TimedPrices {
     prices: BoundPrices,
     effective_at: i64,
 }
+struct SellingRow {
+    prices: BoundPrices,
+    cost: BoundPrices,
+    effective_at: i64,
+}
 
 fn migration(version: i64, description: &'static str, sql: &'static str) -> Migration {
     Migration::new(
@@ -1076,6 +1099,21 @@ fn read_prices(row: &sqlx::postgres::PgRow) -> Result<TokenPrices, StoreError> {
     })
 }
 
+fn read_cost(row: &sqlx::postgres::PgRow) -> Result<TokenPrices, StoreError> {
+    let currency = read_currency(&text_cell(row, "cost_currency")?)?;
+    let money = |name: &str| -> Result<Money, StoreError> {
+        Ok(Money {
+            currency,
+            minor_units: read_units(i64_cell(row, name)?)?,
+        })
+    };
+    Ok(TokenPrices {
+        input: money("cost_input_minor")?,
+        cached_input: money("cost_cached_input_minor")?,
+        output: money("cost_output_minor")?,
+    })
+}
+
 fn read_clock(value: i64) -> Result<UnixMillis, StoreError> {
     u64::try_from(value)
         .map(UnixMillis)
@@ -1170,7 +1208,7 @@ fn read_discount(row: &sqlx::postgres::PgRow) -> Result<DiscountVersion, StoreEr
 
 fn prepare_selling(
     version: &SellingPriceVersion,
-) -> Result<TimedPrices, PriceVersionError<StoreError>> {
+) -> Result<SellingRow, PriceVersionError<StoreError>> {
     texts(&[
         &version.id.0,
         &version.channel.0,
@@ -1179,8 +1217,9 @@ fn prepare_selling(
         &version.discount.0,
     ])
     .map_err(PriceVersionError::Storage)?;
-    Ok(TimedPrices {
-        prices: bind_prices(version.prices).map_err(PriceVersionError::Storage)?,
+    Ok(SellingRow {
+        prices: bind_prices(version.selling).map_err(PriceVersionError::Storage)?,
+        cost: bind_prices(version.cost).map_err(PriceVersionError::Storage)?,
         effective_at: clock(version.effective_at).map_err(PriceVersionError::Storage)?,
     })
 }
@@ -1190,7 +1229,8 @@ fn read_selling(row: &sqlx::postgres::PgRow) -> Result<SellingPriceVersion, Stor
         id: SellingPriceVersionId(text_required(row, "id")?),
         channel: ChannelId(text_required(row, "channel")?),
         model: ModelId(text_required(row, "model")?),
-        prices: read_prices(row)?,
+        cost: read_cost(row)?,
+        selling: read_prices(row)?,
         effective_at: read_clock(i64_cell(row, "effective_at")?)?,
         official: OfficialPriceVersionId(text_required(row, "official")?),
         discount: DiscountVersionId(text_required(row, "discount")?),
@@ -1259,6 +1299,10 @@ where
         .bind(bound.effective_at)
         .bind(version.official.0.as_str())
         .bind(version.discount.0.as_str())
+        .bind(bound.cost.code)
+        .bind(bound.cost.input)
+        .bind(bound.cost.cached)
+        .bind(bound.cost.output)
         .execute(executor)
         .await
         .map_err(|error| map_insert(error, SELLING_ID, SELLING_AT))?;

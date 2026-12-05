@@ -85,6 +85,31 @@ pub fn selling_prices(
     })
 }
 
+pub(crate) fn cost_prices(
+    official: TokenPrices,
+    discount: DiscountRatio,
+) -> Result<TokenPrices, CalcError> {
+    if discount.denominator == 0 {
+        return Err(CalcError::ZeroDenominator);
+    }
+    let cost = |money: Money| -> Result<Money, CalcError> {
+        let product = u128::from(money.minor_units)
+            .checked_mul(u128::from(discount.numerator))
+            .ok_or(CalcError::Overflow)?;
+        let units = i64::try_from(product.div_ceil(u128::from(discount.denominator)))
+            .map_err(|_| CalcError::Overflow)?;
+        Ok(Money {
+            currency: money.currency,
+            minor_units: units.cast_unsigned(),
+        })
+    };
+    Ok(TokenPrices {
+        input: cost(official.input)?,
+        cached_input: cost(official.cached_input)?,
+        output: cost(official.output)?,
+    })
+}
+
 fn scale_unit(minor_units: u64, coefficient: DiscountRatio) -> Result<u64, CalcError> {
     let product = u128::from(minor_units)
         .checked_mul(u128::from(coefficient.numerator))
@@ -102,7 +127,7 @@ mod tests {
     use billing::model::{DiscountRatio, TokenPrices};
     use kernel::model::{Currency, Money};
 
-    use super::{selling_prices, CalcError};
+    use super::{cost_prices, selling_prices, CalcError};
 
     fn tp(currency: Currency, input: u64, cached: u64, output: u64) -> TokenPrices {
         let m = |minor_units| Money {
@@ -209,5 +234,73 @@ mod tests {
             let got = selling_prices(official, coefficient, discount);
             assert_eq!(got, Err(expected));
         }
+    }
+
+    #[test]
+    fn cost_rounds_each_kind_up_and_keeps_zero() {
+        let official = tp(Currency::Usd, 1_000, 101, 0);
+        assert_eq!(
+            cost_prices(
+                official,
+                DiscountRatio {
+                    numerator: 9,
+                    denominator: 10
+                }
+            ),
+            Ok(tp(Currency::Usd, 900, 91, 0))
+        );
+        assert_eq!(
+            cost_prices(
+                tp(Currency::Cny, 7, 3, 5),
+                DiscountRatio {
+                    numerator: 1,
+                    denominator: 1
+                }
+            ),
+            Ok(tp(Currency::Cny, 7, 3, 5))
+        );
+        assert_eq!(
+            cost_prices(
+                official,
+                DiscountRatio {
+                    numerator: 1,
+                    denominator: 0
+                }
+            ),
+            Err(CalcError::ZeroDenominator)
+        );
+        let max = tp(Currency::Usd, u64::MAX, 1, 1);
+        assert_eq!(
+            cost_prices(
+                max,
+                DiscountRatio {
+                    numerator: u64::MAX,
+                    denominator: 1
+                }
+            ),
+            Err(CalcError::Overflow)
+        );
+        let edge = tp(Currency::Usd, i64::MAX.cast_unsigned(), 1, 1);
+        assert_eq!(
+            cost_prices(
+                edge,
+                DiscountRatio {
+                    numerator: 1,
+                    denominator: 1
+                }
+            )
+            .map(|p| p.input.minor_units),
+            Ok(i64::MAX.cast_unsigned())
+        );
+        assert_eq!(
+            cost_prices(
+                edge,
+                DiscountRatio {
+                    numerator: 2,
+                    denominator: 1
+                }
+            ),
+            Err(CalcError::Overflow)
+        );
     }
 }

@@ -7,7 +7,7 @@ use billing::model::{
     OfficialPriceVersion, OfficialPriceVersionId, SellingPriceVersion, SellingPriceVersionId,
     TokenPrices, TokenUsage, VersionOrigin,
 };
-use billing::ports::{PriceVersions, Pricing};
+use billing::ports::{PriceVersions, Pricing, Quoted};
 use kernel::model::{ChannelId, Currency, ModelId, Money, PlatformId, UnixMillis};
 
 use pricing_guard::{BlockReason, ChangeThreshold, FetchStatus, MappingStatus, PriceKind};
@@ -212,7 +212,8 @@ fn selling(id: &str, at: u64, prices: TokenPrices) -> SellingPriceVersion {
         id: SellingPriceVersionId(id.into()),
         channel: ChannelId("qiniu".into()),
         model: ModelId("gpt-4o-mini".into()),
-        prices,
+        cost: prices,
+        selling: prices,
         effective_at: UnixMillis(at),
         official: OfficialPriceVersionId("missing-official".into()),
         discount: DiscountVersionId("missing-discount".into()),
@@ -278,11 +279,11 @@ fn selling_rejections_do_not_write() {
         let mut empty_model = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
         empty_model.model = ModelId(String::new());
         let mut mixed = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
-        mixed.prices.output.currency = Currency::Cny;
+        mixed.selling.output.currency = Currency::Cny;
         let mut clock = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
         clock.effective_at = UnixMillis(u64::MAX);
         let mut minor = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
-        minor.prices.input.minor_units = above_i64();
+        minor.selling.input.minor_units = above_i64();
         let mut empty_official = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
         empty_official.official = OfficialPriceVersionId(String::new());
         let mut nul_discount = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
@@ -429,7 +430,7 @@ fn official_versions_follow_time_and_reject_mutation() {
                 .concat(),
             )
             .await,
-            "1,official|2,discount|3,selling|4,selling_candidates|5,channel_sale_coefficients|6,discount_reserved_id|7,pending_confirmations|8,listing_records|9,pending_candidate_unique|10,pending_auto_promotions"
+            "1,official|2,discount|3,selling|4,selling_candidates|5,channel_sale_coefficients|6,discount_reserved_id|7,pending_confirmations|8,listing_records|9,pending_candidate_unique|10,pending_auto_promotions|11,selling_cost"
         );
         assert_eq!(
             columns(store.pool(), "official_price_versions").await,
@@ -447,8 +448,9 @@ fn official_versions_follow_time_and_reject_mutation() {
         assert_eq!(
             columns(store.pool(), "selling_price_versions").await,
             [
-                "cached_input_currency,cached_input_minor,channel,discount,",
-                "effective_at,id,input_currency,input_minor,model,official,",
+                "cached_input_currency,cached_input_minor,channel,",
+                "cost_cached_input_minor,cost_currency,cost_input_minor,cost_output_minor,",
+                "discount,effective_at,id,input_currency,input_minor,model,official,",
                 "output_currency,output_minor",
             ]
             .concat()
@@ -1664,7 +1666,8 @@ fn propose_selling_prefers_model_discount_falls_back_to_channel_and_isolates_sel
         pv_ok(store.insert_discount(d_mod).await)?;
         let got_ch = propose_at(&store, "qiniu", full, 150, "cand-150").await?;
         let p_ch = prices(Currency::Usd, 1_000_000_000, 100, 4_000_000_000);
-        let want_ch = want_cand("cand-150", 150, p_ch, "o-100", "d-ch-100");
+        let mut want_ch = want_cand("cand-150", 150, p_ch, "o-100", "d-ch-100");
+        want_ch.cost = prices(Currency::Usd, 900_000_000, 90, 3_600_000_000);
         assert_eq!(got_ch, want_ch);
         assert_eq!(
             pv_ok(store.candidate_at(&ch, &m, UnixMillis(150)).await)?,
@@ -1675,7 +1678,8 @@ fn propose_selling_prefers_model_discount_falls_back_to_channel_and_isolates_sel
         pv_ok(store.insert_discount(d_ch_new).await)?;
         let got_mod = propose_at(&store, "qiniu", full, 400, "cand-400").await?;
         let p_mod = prices(Currency::Usd, 1_000_000_000, 100, 4_000_000_000);
-        let want_mod = want_cand("cand-400", 400, p_mod, "o-100", "d-mod-300");
+        let mut want_mod = want_cand("cand-400", 400, p_mod, "o-100", "d-mod-300");
+        want_mod.cost = prices(Currency::Usd, 800_000_000, 80, 3_200_000_000);
         assert_eq!(got_mod, want_mod);
         assert_eq!(
             pv_ok(store.candidate_at(&ch, &m, UnixMillis(400)).await)?,
@@ -1849,13 +1853,15 @@ fn propose_selling_uses_stored_coefficient_and_no_discount_fallback() -> TestRes
         pv_ok(store.insert_discount(d_ch).await)?;
         put_coeff(&store, "k-100", "qiniu", ratio(95, 100), 100).await?;
         let got = propose_at(&store, "qiniu", ratio(1, 1), 150, "cand-150").await?;
-        let want = want_cand("cand-150", 150, scaled, "o-100", "d-ch-100");
+        let mut want = want_cand("cand-150", 150, scaled, "o-100", "d-ch-100");
+        want.cost = prices(Currency::Usd, 900_000_000, 180_000_000, 3_600_000_000);
         assert_eq!(got, want);
         let read = pv_ok(store.candidate_at(&ch, &m, UnixMillis(150)).await)?;
         assert_eq!(read, want);
         put_coeff(&store, "k-300", "qiniu", ratio(1, 1), 300).await?;
         let got_full = propose_at(&store, "qiniu", ratio(1, 1), 350, "cand-350").await?;
-        let want_full = want_cand("cand-350", 350, orig, "o-100", "d-ch-100");
+        let mut want_full = want_cand("cand-350", 350, orig, "o-100", "d-ch-100");
+        want_full.cost = want.cost;
         assert_eq!(got_full, want_full);
         let mut d_low = discount("d-low-100", DiscountScope::Channel, 100, 8);
         d_low.channel = ChannelId("low-ch".into());
@@ -1900,6 +1906,7 @@ fn propose_selling_uses_non_unit_param_coefficient_without_stored_row() -> TestR
         let p_up = prices(Currency::Usd, 1_100, 112, 4_400);
         let mut want_up = want_cand("cand-up", 150, p_up, "o-100", NO_DISCOUNT_VERSION_ID);
         want_up.channel = direct.clone();
+        want_up.cost = orig;
         assert_eq!(got_up, want_up);
         let read_up = pv_ok(store.candidate_at(&direct, &model, UnixMillis(150)).await)?;
         assert_eq!(read_up, want_up);
@@ -1910,7 +1917,8 @@ fn propose_selling_uses_non_unit_param_coefficient_without_stored_row() -> TestR
         pv_ok(store.insert_discount(d_ch).await)?;
         let got_down = propose_at(&store, "qiniu", ratio(95, 100), 150, "cand-down").await?;
         let p_down = prices(Currency::Usd, 950, 96, 3_800);
-        let want_down = want_cand("cand-down", 150, p_down, "o-100", "d-ch-100");
+        let mut want_down = want_cand("cand-down", 150, p_down, "o-100", "d-ch-100");
+        want_down.cost = prices(Currency::Usd, 900, 91, 3_600);
         assert_eq!(got_down, want_down);
         let read_down = pv_ok(store.candidate_at(&ch, &model, UnixMillis(150)).await)?;
         assert_eq!(read_down, want_down);
@@ -2094,6 +2102,7 @@ fn propose_selling_uses_the_model_or_channel_discount_ratio() -> TestResult {
             let got = propose_at(&store, ch, full, 150, cid).await?;
             let mut want = want_cand(cid, 150, scaled, "o-100", disc);
             want.channel = ChannelId(ch.into());
+            want.cost = prices(Currency::Usd, 800_000_000, 160_000_000, 3_200_000_000);
             assert_eq!(got, want);
             assert_eq!(count(store.pool(), cands).await, rows);
         }
@@ -2276,7 +2285,8 @@ fn confirm_candidate_preserves_a_real_discount_id() -> TestResult {
         let (u200, u250) = (UnixMillis(200), UnixMillis(250));
         let blocked = store.promote_candidate(ch, m, u200, t).await?;
         assert!(matches!(blocked, PromoteOutcome::Blocked(_)));
-        let want = want_cand("c-200", 250, p1, "o-150", "d-100");
+        let mut want = want_cand("c-200", 250, p1, "o-150", "d-100");
+        want.cost = prices(Currency::Usd, 320_000_000, 64_000_000, 1_280_000_000);
         let confirmed = store.confirm_candidate(ch, m, u200, u250).await?;
         assert_eq!(confirmed, want);
         let got_disc = decode_candidate_discount(&confirmed.discount);
@@ -2549,7 +2559,7 @@ fn review_candidate_promotes_a_missing_cache_price_but_queues_a_vanished_one() -
         let human = second
             .confirm_candidate(&ch, &m, UnixMillis(200), UnixMillis(200))
             .await?;
-        assert_eq!(human.prices.cached_input.minor_units, 0);
+        assert_eq!(human.selling.cached_input.minor_units, 0);
         Ok(())
     })
 }
@@ -2683,7 +2693,7 @@ fn review_candidate_is_idempotent_for_a_repeated_candidate_check() -> TestResult
         assert_eq!(count(store.pool(), "pending_confirmations").await, 1);
         assert_eq!(alert_text(sink)?.lines().count(), 1);
         let sink2 = WriteAlertSink::new(Vec::new());
-        let c300 = selling("c-300", 300, cand.prices);
+        let c300 = selling("c-300", 300, cand.selling);
         pv_ok(store.insert_candidate(c300).await)?;
         let c3 = check("q-3", 300, ok_f, mapped, t);
         let third_res = store.review_candidate(&c3, &sink2).await?;
@@ -2750,7 +2760,7 @@ fn review_candidate_rejects_a_reused_id_before_deduplicating() -> TestResult {
             panic!("expected queued, got {r1:?}");
         };
         assert_eq!(first.id, "q-1");
-        let c300 = selling("c-300", 300, cand.prices);
+        let c300 = selling("c-300", 300, cand.selling);
         pv_ok(store.insert_candidate(c300).await)?;
         let c2 = check("q-2", 300, ok_f, mapped, t);
         let r2 = store.review_candidate(&c2, &sink).await?;
@@ -2878,7 +2888,11 @@ fn units(snapshot: &SellingSnapshot, usage: &ModelUsage) -> Result<u64, Snapshot
     snapshot.price(usage).map(|money| money.minor_units)
 }
 
-fn is_price_source_ready<T: Pricing<Usage = ModelUsage, Error: Send> + Send + 'static>() {}
+fn is_price_source_ready<T>()
+where
+    T: Pricing<Usage = ModelUsage, Error: Send> + Quoted + Send + 'static,
+{
+}
 
 #[test]
 fn snapshot_prices_match_the_known_vectors() -> TestResult {
@@ -2960,7 +2974,7 @@ fn snapshot_rejects_zero_and_non_usd_prices_and_cached_above_input() -> TestResu
     let z_in = snap(prices(Currency::Usd, 0, 5, 7));
     assert!(matches!(z_in, Err(ZeroPrice(Input))));
     let no_cache = snap(prices(Currency::Usd, 9, 0, 7))?;
-    assert_eq!(no_cache.version().prices.cached_input.minor_units, 0);
+    assert_eq!(no_cache.version().selling.cached_input.minor_units, 0);
     let z_out = snap(prices(Currency::Usd, 9, 5, 0));
     assert!(matches!(z_out, Err(ZeroPrice(Output))));
     let z_in_ca = snap(prices(Currency::Usd, 0, 0, 7));
@@ -2978,16 +2992,22 @@ fn snapshot_rejects_zero_and_non_usd_prices_and_cached_above_input() -> TestResu
     let above = snap(prices(Currency::Usd, 5, 6, 7));
     assert!(matches!(above, Err(CachedAboveInput)));
     let equal = snap(prices(Currency::Usd, 5, 5, 7))?;
-    assert_eq!(equal.version().prices.cached_input.minor_units, 5);
+    assert_eq!(equal.version().selling.cached_input.minor_units, 5);
     Ok(())
 }
 
 #[test]
 fn snapshot_exposes_the_frozen_version_and_is_send_static() -> TestResult {
-    let want = selling("s-1", 100, prices(Currency::Usd, 9, 5, 7));
-    let snapshot = snap(want.prices)?;
+    let mut want = selling("s-1", 100, prices(Currency::Usd, 9, 5, 7));
+    want.cost = prices(Currency::Usd, 8, 4, 6);
+    let snapshot = SellingSnapshot::new(want.clone())?;
     assert_eq!(snapshot.version().id.0, "s-1");
     assert_eq!(snapshot.version(), &want);
+    assert_eq!(Quoted::version(&snapshot), &want);
+    assert_eq!(
+        units(&snapshot, &usage("gpt-4o-mini", 1_000_000, 0, 0)),
+        Ok(9)
+    );
     is_price_source_ready::<SellingSnapshot>();
     Ok(())
 }
@@ -4232,6 +4252,137 @@ fn review_candidate_skips_audit_without_pending_or_after_manual_confirm() -> Tes
             count(store_manual.pool(), "pending_auto_promotions").await,
             0
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn selling_and_candidate_rows_keep_cost_apart_from_selling() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let mut row = selling("s-cost", 100, prices(Currency::Usd, 105, 21, 420));
+        row.cost = prices(Currency::Usd, 100, 20, 400);
+        let (ch, m) = (row.channel.clone(), row.model.clone());
+        pv_ok(store.insert_selling(row.clone()).await)?;
+        pv_ok(store.insert_candidate(row.clone()).await)?;
+        assert_eq!(
+            pv_ok(store.selling_at(&ch, &m, UnixMillis(100)).await)?,
+            row
+        );
+        assert_eq!(
+            pv_ok(store.candidate_at(&ch, &m, UnixMillis(100)).await)?,
+            row
+        );
+        let table = pv_ok(store.selling_table_at(&ch, UnixMillis(100)).await)?;
+        assert_eq!(table, [row.clone()]);
+        let mut mixed = selling("s-mixed", 200, prices(Currency::Usd, 105, 21, 420));
+        mixed.cost.output.currency = Currency::Cny;
+        expect_code(store.insert_selling(mixed.clone()).await, "mixed");
+        expect_code(store.insert_candidate(mixed).await, "mixed");
+        let mut big = selling("s-big", 200, prices(Currency::Usd, 105, 21, 420));
+        big.cost.cached_input.minor_units = above_i64();
+        expect_code(store.insert_selling(big).await, "minor");
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 1);
+        assert_eq!(count(store.pool(), "selling_candidate_versions").await, 1);
+        let bad = "UPDATE selling_candidate_versions SET cost_currency = 'EUR'";
+        sqlx::query("ALTER TABLE selling_candidate_versions DISABLE TRIGGER USER")
+            .execute(store.pool())
+            .await?;
+        sqlx::query("ALTER TABLE selling_candidate_versions DROP CONSTRAINT selling_candidate_versions_cost_currency_check")
+            .execute(store.pool())
+            .await?;
+        sqlx::query(bad).execute(store.pool()).await?;
+        expect_code(
+            store.candidate_at(&ch, &m, UnixMillis(100)).await,
+            "corrupt",
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn migration_0011_backfills_cost_from_official_and_discount() -> TestResult {
+    const MIG_0011: &str = include_str!("../migrations/0011_selling_cost.sql");
+    const INSERT_OLD: &str = concat!(
+        "INSERT INTO {table} (id, channel, model, input_currency, input_minor, ",
+        "cached_input_currency, cached_input_minor, output_currency, output_minor, ",
+        "effective_at, official, discount) VALUES ",
+        "($1, 'qiniu', 'gpt-4o-mini', 'USD', 1, 'USD', 1, 'USD', 1, $2, $3, $4)",
+    );
+    const COST: &str = concat!(
+        "SELECT id || ':' || cost_currency || ',' || cost_input_minor || ',' || ",
+        "cost_cached_input_minor || ',' || cost_output_minor FROM {table} ORDER BY id",
+    );
+
+    async fn rewind(pool: &sqlx::PgPool) -> TestResult {
+        for table in ["selling_price_versions", "selling_candidate_versions"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE {table} DROP COLUMN cost_currency, DROP COLUMN cost_input_minor, DROP COLUMN cost_cached_input_minor, DROP COLUMN cost_output_minor"
+            )))
+            .execute(pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn old_row(pool: &sqlx::PgPool, table: &str, row: (&str, i64, &str, &str)) -> TestResult {
+        sqlx::query(sqlx::AssertSqlSafe(INSERT_OLD.replace("{table}", table)))
+            .bind(row.0)
+            .bind(row.1)
+            .bind(row.2)
+            .bind(row.3)
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
+    run_pg(async {
+        let store = fresh_store().await?;
+        let pool = store.pool();
+        let off = official("o-100", 100, prices(Currency::Usd, 1_000, 101, 4_001));
+        pv_ok(store.insert_official(off).await)?;
+        pv_ok(
+            store
+                .insert_discount(discount("d-9", DiscountScope::Channel, 100, 9))
+                .await,
+        )?;
+        rewind(pool).await?;
+        old_row(pool, "selling_price_versions", ("s-1", 100, "o-100", "d-9")).await?;
+        old_row(
+            pool,
+            "selling_price_versions",
+            ("s-2", 200, "o-100", NO_DISCOUNT_VERSION_ID),
+        )
+        .await?;
+        old_row(
+            pool,
+            "selling_candidate_versions",
+            ("c-1", 100, "o-100", "d-9"),
+        )
+        .await?;
+        sqlx::raw_sql(MIG_0011).execute(pool).await?;
+        let sold = scalar(pool, &COST.replace("{table}", "selling_price_versions")).await;
+        assert_eq!(sold, "s-1:USD,900,91,3601|s-2:USD,1000,101,4001");
+        let cands = scalar(pool, &COST.replace("{table}", "selling_candidate_versions")).await;
+        assert_eq!(cands, "c-1:USD,900,91,3601");
+        let update = sqlx::query("UPDATE selling_price_versions SET cost_input_minor = 1")
+            .execute(pool)
+            .await;
+        assert!(update.is_err(), "update trigger must be back on");
+
+        let orphan = fresh_store().await?;
+        rewind(orphan.pool()).await?;
+        old_row(
+            orphan.pool(),
+            "selling_price_versions",
+            ("s-x", 100, "o-missing", "d-9"),
+        )
+        .await?;
+        let failed = sqlx::raw_sql(MIG_0011).execute(orphan.pool()).await;
+        let Err(sqlx::Error::Database(db)) = failed else {
+            panic!("expected NOT NULL failure, got {failed:?}");
+        };
+        assert_eq!(db.code().as_deref(), Some("23502"));
         Ok(())
     })
 }

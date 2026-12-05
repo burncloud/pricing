@@ -1,6 +1,6 @@
 use billing::errors::{PriceVersionError, PriceVersionRejection};
 use billing::model::{ModelUsage, SellingPriceVersion};
-use billing::ports::Pricing;
+use billing::ports::{Pricing, Quoted};
 use kernel::model::{ChannelId, Currency, ModelId, Money, UnixMillis};
 use pricing_guard::PriceKind;
 
@@ -40,7 +40,7 @@ pub enum SnapshotPriceError {
     Overflow,
 }
 
-/// 一次请求冻结下来的渠道售价：持有请求时刻生效的那一条售价版本，之后新增、改价或转生效都不影响它。冻结额与结算用同一个快照计价，就是同一个价格版本；`version()` 给出这个版本，供账单字段（T-0012-5-2）记录。
+/// 一次请求冻结下来的渠道售价：持有请求时刻生效的那一条售价版本，之后新增、改价或转生效都不影响它。冻结额与结算用同一个快照计价，就是同一个价格版本；`version()` 和 `Quoted::version` 给出这个版本，网关用它构造账单的 `PricingBasis`（T-0012-5-2）。计价只用版本里的 `selling`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SellingSnapshot {
     version: SellingPriceVersion,
@@ -53,7 +53,7 @@ impl SellingSnapshot {
     ///
     /// 按输入、缓存输入、输出的顺序，某类单价币种不是 USD 返回 [`SnapshotError::NotUsd`]，输入或输出单价为 0 返回 [`SnapshotError::ZeroPrice`]（缓存输入单价为 0 不报错）；三类都通过后，缓存输入单价高于输入单价返回 [`SnapshotError::CachedAboveInput`]。
     pub fn new(version: SellingPriceVersion) -> Result<Self, SnapshotError> {
-        let p = version.prices;
+        let p = version.selling;
         for (kind, money) in [
             (PriceKind::Input, p.input),
             (PriceKind::CachedInput, p.cached_input),
@@ -79,6 +79,12 @@ impl SellingSnapshot {
     }
 }
 
+impl Quoted for SellingSnapshot {
+    fn version(&self) -> &SellingPriceVersion {
+        &self.version
+    }
+}
+
 impl Pricing for SellingSnapshot {
     type Usage = ModelUsage;
     type Error = SnapshotPriceError;
@@ -87,7 +93,7 @@ impl Pricing for SellingSnapshot {
         if usage.model != self.version.model {
             return Err(SnapshotPriceError::ModelMismatch);
         }
-        let p = self.version.prices;
+        let p = self.version.selling;
         let t = usage.tokens;
         let input = u128::from(t.input_tokens) * u128::from(p.input.minor_units);
         let cached_rate = match p.cached_input.minor_units {
