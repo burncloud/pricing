@@ -2198,6 +2198,20 @@ fn promote_candidate_blocks_a_big_change_and_keeps_the_old_price() -> TestResult
 }
 
 #[test]
+fn promote_candidate_rejects_non_exact_time() -> TestResult {
+    run_pg(async {
+        let (store, old, cand) = seed_price_drop().await?;
+        let (ch, m, t) = (&cand.channel, &cand.model, ChangeThreshold::new(70)?);
+        let later = UnixMillis(250);
+        assert_eq!(pv_ok(store.candidate_at(ch, m, later).await)?, cand);
+        assert_no_cand(store.promote_candidate(ch, m, later, t).await);
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 1);
+        assert_eq!(selling_row(&store, ch, m, 250).await, old);
+        Ok(())
+    })
+}
+
+#[test]
 fn confirm_candidate_writes_a_blocked_price_from_the_confirmation_time() -> TestResult {
     run_pg(async {
         let (store, old, cand) = seed_price_drop().await?;
@@ -2210,9 +2224,47 @@ fn confirm_candidate_writes_a_blocked_price_from_the_confirmation_time() -> Test
         assert_eq!(store.confirm_candidate(ch, m, u200, u250).await?, want);
         assert_eq!(selling_row(&store, ch, m, 249).await, old);
         assert_eq!(selling_row(&store, ch, m, 250).await, want);
-        assert!(store.confirm_candidate(ch, m, u200, u250).await.is_err());
+        let other = propose_at(&store, "qiniu", ratio(1, 1), 210, "c-210").await?;
+        assert_eq!(other.id, SellingPriceVersionId("c-210".into()));
+        let dup_at = store.confirm_candidate(ch, m, UnixMillis(210), u250).await;
+        assert!(matches!(
+            dup_at,
+            Err(PromoteError::Store(PriceVersionError::Rejected(
+                PriceVersionRejection::DuplicateEffectiveAt
+            )))
+        ));
+        assert_eq!(selling_row(&store, ch, m, 250).await, want);
         assert_eq!(count(store.pool(), "selling_price_versions").await, 2);
         assert_no_cand(store.confirm_candidate(ch, m, u250, u300).await);
+        Ok(())
+    })
+}
+
+#[test]
+fn confirm_candidate_preserves_a_real_discount_id() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let p0 = prices(Currency::Usd, 1_000_000_000, 200_000_000, 4_000_000_000);
+        let p1 = prices(Currency::Usd, 400_000_000, 80_000_000, 1_600_000_000);
+        pv_ok(store.insert_official(official("o-100", 100, p0)).await)?;
+        pv_ok(store.insert_official(official("o-150", 150, p1)).await)?;
+        let disc = discount("d-100", DiscountScope::Channel, 100, 8);
+        pv_ok(store.insert_discount(disc).await)?;
+        pv_ok(store.insert_selling(selling("s-100", 100, p0)).await)?;
+        let cand = propose_at(&store, "qiniu", ratio(1, 1), 200, "c-200").await?;
+        let disc_id = DiscountVersionId("d-100".into());
+        assert_eq!(cand.discount, disc_id);
+        let (ch, m, t) = (&cand.channel, &cand.model, ChangeThreshold::default());
+        let (u200, u250) = (UnixMillis(200), UnixMillis(250));
+        let blocked = store.promote_candidate(ch, m, u200, t).await?;
+        assert!(matches!(blocked, PromoteOutcome::Blocked(_)));
+        let want = want_cand("c-200", 250, p1, "o-150", "d-100");
+        let confirmed = store.confirm_candidate(ch, m, u200, u250).await?;
+        assert_eq!(confirmed, want);
+        let got_disc = decode_candidate_discount(&confirmed.discount);
+        assert_eq!(got_disc, CandidateDiscount::Version(disc_id));
+        assert_ne!(confirmed.discount.0, NO_DISCOUNT_VERSION_ID);
+        assert_eq!(selling_row(&store, ch, m, 250).await, want);
         Ok(())
     })
 }
