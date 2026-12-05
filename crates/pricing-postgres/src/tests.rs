@@ -2394,6 +2394,10 @@ fn snapshot_rejects_a_model_mismatch_and_overflow() -> TestResult {
     assert_eq!(units(&max, &all_max), overflow);
     let in_out = usage("gpt-4o-mini", u64::MAX, 0, u64::MAX);
     assert_eq!(units(&max, &in_out), overflow);
+    let add_in_cached = usage("gpt-4o-mini", u64::MAX, 3, 0);
+    assert_eq!(units(&max, &add_in_cached), overflow);
+    let add_with_output = usage("gpt-4o-mini", u64::MAX, 0, 3);
+    assert_eq!(units(&max, &add_with_output), overflow);
     Ok(())
 }
 
@@ -2422,6 +2426,10 @@ fn snapshot_rejects_zero_and_non_usd_prices_and_cached_above_input() -> TestResu
     assert!(matches!(z_ca, Err(ZeroPrice(CachedInput))));
     let z_out = snap(prices(Currency::Usd, 9, 5, 0));
     assert!(matches!(z_out, Err(ZeroPrice(Output))));
+    let z_in_ca = snap(prices(Currency::Usd, 0, 0, 7));
+    assert!(matches!(z_in_ca, Err(ZeroPrice(Input))));
+    let z_ca_out = snap(prices(Currency::Usd, 9, 0, 0));
+    assert!(matches!(z_ca_out, Err(ZeroPrice(CachedInput))));
     let n_in = snap(tp(cny(9), usd(5), usd(7)));
     assert!(matches!(n_in, Err(NotUsd(Input))));
     let n_ca = snap(tp(usd(9), cny(5), usd(7)));
@@ -2480,6 +2488,12 @@ fn selling_snapshot_freezes_the_price_in_effect_at_request_time() -> TestResult 
         assert_eq!(units(&new300, &base), Ok(6_000_000));
         let again250 = store.selling_snapshot(&ch, &m, UnixMillis(250)).await?;
         assert_eq!(again250.version().id.0, "s-200");
+        let other_ch = ChannelId("other".into());
+        let other_m = ModelId("gpt-4o".into());
+        let wrong_channel = store.selling_snapshot(&other_ch, &m, UnixMillis(300)).await;
+        assert!(matches!(wrong_channel, Err(SnapshotError::NoPrice)));
+        let wrong_model = store.selling_snapshot(&ch, &other_m, UnixMillis(300)).await;
+        assert!(matches!(wrong_model, Err(SnapshotError::NoPrice)));
         Ok(())
     })
 }
@@ -2500,7 +2514,7 @@ fn selling_snapshot_never_reads_candidates_until_they_are_promoted() -> TestResu
         assert_eq!(still_old.version().id.0, "s-100");
         let wide_t = ChangeThreshold::new(70)?;
         let promoted = store.promote_candidate(ch, m, u200, wide_t).await?;
-        assert_eq!(promoted, PromoteOutcome::Promoted(cand));
+        assert_eq!(promoted, PromoteOutcome::Promoted(cand.clone()));
         let after = store.selling_snapshot(ch, m, u200).await?;
         assert_eq!(after.version().id.0, "c-200");
         assert_eq!(units(&after, &req), Ok(1_200_000));
