@@ -225,6 +225,8 @@ impl PostgresPriceVersions {
 
     /// 执行本 crate 的迁移。已经执行过的版本会再成功一次。记录写在 [`MIGRATIONS_TABLE`]。
     ///
+    /// 首次部署或对已有 `discount_versions` 表的库执行迁移 0006（`discount_reserved_id`）前，须先确认 `SELECT id FROM discount_versions WHERE id = 'pricing:no-discount';` 返回空；若已有该行，迁移会因 CHECK 约束失败且不会自动删改存量行，应先停下由运维确认来源后再处置。
+    ///
     /// # Errors
     ///
     /// 迁移失败时返回 [`StoreError::Migrate`]。
@@ -341,7 +343,7 @@ impl PostgresPriceVersions {
     ///
     /// # Errors
     ///
-    /// 同一渠道、同一 `DiscountScope`、同一 `effective_at` 返回 `PriceVersionError::Rejected`（`PriceVersionRejection::DuplicateEffectiveAt`）。版本 ID 重复、使用保留标识 [`NO_DISCOUNT_VERSION_ID`]、空字符串、`NUL`、分母为 0、整数或 `effective_at` 超出 `BIGINT`、数据库失败都返回 `PriceVersionError::Storage`，分别是 `StoreError::DuplicateId`、`StoreError::ReservedId`、`Empty`、`Nul`、`ZeroDenominator`、`MinorOutOfRange`、`ClockOutOfRange`、`Database`。
+    /// 先校验文本字段（含 `DiscountScope::Model` 的模型名）非空且不含 `NUL`，再拒绝保留标识 [`NO_DISCOUNT_VERSION_ID`]。同一渠道、同一 `DiscountScope`、同一 `effective_at` 返回 `PriceVersionError::Rejected`（`PriceVersionRejection::DuplicateEffectiveAt`）。版本 ID 重复、使用保留标识 [`NO_DISCOUNT_VERSION_ID`]、空字符串、`NUL`、分母为 0、整数或 `effective_at` 超出 `BIGINT`、数据库失败都返回 `PriceVersionError::Storage`，分别是 `StoreError::DuplicateId`、`StoreError::ReservedId`、`Empty`、`Nul`、`ZeroDenominator`、`MinorOutOfRange`、`ClockOutOfRange`、`Database`。
     pub async fn insert_discount(
         &self,
         version: DiscountVersion,
@@ -1080,12 +1082,12 @@ fn prepare_discount(
 ) -> Result<BoundDiscount<'_>, PriceVersionError<StoreError>> {
     texts(&[&version.id.0, &version.channel.0, &version.origin.0])
         .map_err(PriceVersionError::Storage)?;
-    if version.id.0 == NO_DISCOUNT_VERSION_ID {
-        return Err(PriceVersionError::Storage(StoreError::ReservedId));
-    }
     let (kind, model) = scope_parts(&version.scope);
     if let DiscountScope::Model(name) = &version.scope {
         texts(&[&name.0]).map_err(PriceVersionError::Storage)?;
+    }
+    if version.id.0 == NO_DISCOUNT_VERSION_ID {
+        return Err(PriceVersionError::Storage(StoreError::ReservedId));
     }
     let (numerator, denominator) = bind_ratio(version.ratio).map_err(PriceVersionError::Storage)?;
     Ok(BoundDiscount {
