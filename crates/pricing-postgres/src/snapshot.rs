@@ -10,7 +10,7 @@ const TOKENS_PER_PRICE_UNIT: u128 = 1_000_000;
 
 /// 冻结快照失败。
 ///
-/// `NoPrice` 是请求时刻没有生效售价（含只有候选、还没转生效的情形）。`ZeroPrice` 是某类单价为 0。`NotUsd` 是某类单价的币种不是 USD。`CachedAboveInput` 是缓存输入单价高于输入单价。`Store` 是读取生效售价时存储层失败或拒绝（键为空、含 NUL 等）。任何失败都不用部分价格继续。
+/// `NoPrice` 是请求时刻没有生效售价（含只有候选、还没转生效的情形）。`ZeroPrice` 是某类单价为 0。`NotUsd` 是某类单价的币种不是 USD。`CachedAboveInput` 是缓存输入单价高于输入单价。`Store` 是读取生效售价时存储层失败：渠道或模型为空而另一个有效是 `Empty`，另有数据损坏或数据库失败；含 NUL 的键、两个键都无效、请求时刻大于 `i64::MAX` 都不是 `Store`，而是 `NoPrice`。任何失败都不用部分价格继续。
 #[allow(missing_docs, reason = "变体说明写在枚举文档里")]
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
@@ -110,7 +110,7 @@ impl PostgresPriceVersions {
     ///
     /// # Errors
     ///
-    /// 没有当时生效售价返回 [`SnapshotError::NoPrice`]；币种不是 USD、单价为 0 或缓存输入单价高于输入单价的错误见 [`SellingSnapshot::new`]；键为空、数据损坏或数据库失败等存储层错误返回 [`SnapshotError::Store`]。
+    /// 没有当时生效售价返回 [`SnapshotError::NoPrice`]，读不到的输入也一样：只有一个键含 NUL 而另一个有效、两个键都为空或含 NUL、请求时刻大于 `i64::MAX`（这三种都不访问数据库）；币种不是 USD、单价为 0 或缓存输入单价高于输入单价的错误见 [`SellingSnapshot::new`]；渠道或模型为空而另一个有效（即使请求时刻大于 `i64::MAX` 也一样）、数据损坏或数据库失败等存储层错误返回 [`SnapshotError::Store`]。
     pub async fn selling_snapshot(
         &self,
         channel: &ChannelId,
