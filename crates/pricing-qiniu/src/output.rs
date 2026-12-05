@@ -2,7 +2,7 @@ use std::num::NonZeroU64;
 use std::slice;
 
 use kernel::model::ChannelId;
-use pricing_mapping::{ChannelModelName, MapRule, MappingOutcome, MappingTable, OfficialModel};
+use pricing_mapping::{ChannelModelName, MapRule, MappingTable, OfficialModel, UnmappedEntry};
 
 use crate::{MaxOutputTokens, QiniuModelList, QiniuServiceStatus, QINIU_CHANNEL_ID};
 
@@ -74,8 +74,8 @@ pub struct OutputLimitBatch {
     pub with_limit: Vec<OutputLimitEntry>,
     /// 映射成功且清单给出最大输出为 `0` 的模型，不上架，供后续的 `T-0012-8` 使用。
     pub missing_max_output: Vec<MissingMaxOutput>,
-    /// 保留映射阶段得到的未映射结果，每项均为 [`MappingOutcome::Unmapped`]，供后续的 `T-0012-8` 使用。
-    pub unmapped: Vec<MappingOutcome>,
+    /// 保留映射阶段得到的未映射结果，每项均为 [`UnmappedEntry`]，无法容纳已映射条目，供后续的 `T-0012-8` 使用。
+    pub unmapped: Vec<UnmappedEntry>,
 }
 
 impl OutputLimitBatch {
@@ -84,7 +84,7 @@ impl OutputLimitBatch {
     pub const fn new(
         with_limit: Vec<OutputLimitEntry>,
         missing_max_output: Vec<MissingMaxOutput>,
-        unmapped: Vec<MappingOutcome>,
+        unmapped: Vec<UnmappedEntry>,
     ) -> Self {
         Self {
             with_limit,
@@ -98,7 +98,7 @@ impl OutputLimitBatch {
 ///
 /// 三个输出列表均按 `channel_model` 字典序排列：映射成功且最大输出大于 0 的进入 `with_limit`；
 /// 映射成功且清单给出最大输出为 0 的进入 `missing_max_output`，不上架，供后续的 `T-0012-8` 使用；
-/// 映射失败的结果原样保留在 `unmapped` 中，供后续的 `T-0012-8` 使用；`unavailable` 模型不出现在任何列表中。
+/// 映射失败的未映射条目以 [`UnmappedEntry`] 原样保留在 `unmapped` 中（无法容纳已映射条目），供后续的 `T-0012-8` 使用；`unavailable` 模型不出现在任何列表中。
 #[must_use]
 pub fn classify_output_limits(table: &MappingTable, current: &QiniuModelList) -> OutputLimitBatch {
     let channel = ChannelId(QINIU_CHANNEL_ID.to_owned());
@@ -128,9 +128,7 @@ pub fn classify_output_limits(table: &MappingTable, current: &QiniuModelList) ->
                 }
             }
         }
-        for item in batch.unmapped {
-            unmapped.push(MappingOutcome::from(item));
-        }
+        unmapped.extend(batch.unmapped);
     }
     OutputLimitBatch::new(with_limit, missing_max_output, unmapped)
 }
