@@ -131,6 +131,12 @@ const SELECT_PENDING: &str = concat!(
     "SELECT id, channel, model, candidate_at, created_at, reasons ",
     "FROM pending_confirmations ORDER BY created_at, id",
 );
+const SELECT_PENDING_FOR_CHECK: &str = concat!(
+    "SELECT id, channel, model, candidate_at, created_at, reasons ",
+    "FROM pending_confirmations WHERE id = $1 OR ",
+    "(channel = $2 AND model = $3 AND candidate_at = $4) ",
+    "ORDER BY (id = $1) DESC, created_at, id LIMIT 1",
+);
 const INSERT_LISTING: &str = concat!(
     "INSERT INTO listing_records (channel, model, action, reason, ",
     "max_output_tokens, acted_at) ",
@@ -680,6 +686,29 @@ impl PostgresPriceVersions {
         rows.iter()
             .map(read_pending)
             .collect::<Result<Vec<_>, _>>()
+            .map_err(PriceVersionError::Storage)
+    }
+
+    pub(crate) async fn pending_for_check(
+        &self,
+        id: &str,
+        channel: &ChannelId,
+        model: &ModelId,
+        candidate_at: UnixMillis,
+    ) -> Result<Option<PendingConfirmation>, PriceVersionError<StoreError>> {
+        texts(&[id, &channel.0, &model.0]).map_err(PriceVersionError::Storage)?;
+        let candidate_at = clock(candidate_at).map_err(PriceVersionError::Storage)?;
+        let row = sqlx::query(SELECT_PENDING_FOR_CHECK)
+            .bind(id)
+            .bind(channel.0.as_str())
+            .bind(model.0.as_str())
+            .bind(candidate_at)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage)?;
+        row.as_ref()
+            .map(read_pending)
+            .transpose()
             .map_err(PriceVersionError::Storage)
     }
 

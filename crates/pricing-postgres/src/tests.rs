@@ -2359,6 +2359,285 @@ fn review_candidate_queues_missing_and_zero_price_and_confirm_still_rejects() ->
     })
 }
 
+#[test]
+fn format_alert_escapes_logfmt_values_and_stays_one_line() {
+    let entry = PendingConfirmation {
+        id: "a\"b\\c".into(),
+        channel: ChannelId("q\nx\r\ty".into()),
+        model: ModelId("m\u{1}\u{7f}\u{85}好".into()),
+        candidate_at: Some(UnixMillis(7)),
+        created_at: UnixMillis(9),
+        reasons: vec!["r\tz".into(), "k\u{2028}\u{2029}".into()],
+    };
+    let line = crate::format_alert(&entry);
+    let want = concat!(
+        "event=\"price_confirmation_pending\" id=\"a\\\"b\\\\c\" ",
+        "channel=\"q\\nx\\r\\ty\" model=\"m\\u0001\\u007f\\u0085好\" ",
+        "at=9 candidate_at=7 reasons=\"r\\tz,k\\u2028\\u2029\"",
+    );
+    assert_eq!(line, want);
+    assert!(!line.contains('\n') && !line.contains('\r'));
+    assert!(!line.contains('\u{2028}') && !line.contains('\u{2029}'));
+    let no_cand = PendingConfirmation {
+        candidate_at: None,
+        ..entry
+    };
+    assert!(crate::format_alert(&no_cand).contains(" candidate_at=none "));
+}
+
+#[test]
+fn review_candidate_queues_a_missing_price_when_only_an_earlier_candidate_exists() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let earlier = selling("c-100", 100, prices(Currency::Usd, 5, 3, 7));
+        pv_ok(store.insert_candidate(earlier).await)?;
+        let sink = WriteAlertSink::new(Vec::new());
+        let input = check(
+            "q-1",
+            150,
+            FetchStatus::Succeeded,
+            MappingStatus::Mapped,
+            ChangeThreshold::default(),
+        );
+        let got = store.review_candidate(&input, &sink).await?;
+        let want = PendingConfirmation {
+            id: "q-1".into(),
+            channel: ChannelId("qiniu".into()),
+            model: ModelId("gpt-4o-mini".into()),
+            candidate_at: None,
+            created_at: UnixMillis(150),
+            reasons: vec!["missing_price".into()],
+        };
+        assert_eq!(got, ReviewOutcome::Queued(want.clone()));
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 0);
+        assert_eq!(pv_ok(store.pending_confirmations().await)?, vec![want]);
+        Ok(())
+    })
+}
+
+#[test]
+fn pending_reason_codes_have_no_comma_and_round_trip_through_the_queue() -> TestResult {
+    run_pg(async {
+        let t = ChangeThreshold::default();
+        let mut all = vec![
+            BlockReason::FetchFailed,
+            BlockReason::MappingFailed,
+            BlockReason::MissingPrice,
+        ];
+        for kind in [PriceKind::Input, PriceKind::CachedInput, PriceKind::Output] {
+            all.extend([
+                BlockReason::ZeroPrice { kind },
+                BlockReason::CurrencyMismatch {
+                    kind,
+                    previous: Currency::Cny,
+                    current: Currency::Usd,
+                },
+                BlockReason::ZeroPreviousPrice { kind, current: 5 },
+                BlockReason::PriceChange {
+                    kind,
+                    previous: 1,
+                    current: 2,
+                    threshold: t,
+                },
+                BlockReason::PriceChangeOverflow {
+                    kind,
+                    previous: u64::MAX,
+                    current: 1,
+                    threshold: t,
+                },
+            ]);
+        }
+        let codes: Vec<String> = all.iter().map(BlockReason::code).collect();
+        assert_eq!(codes.len(), 18);
+        assert!(codes.iter().all(|c| !c.contains(',')));
+        let unique: std::collections::BTreeSet<_> = codes.iter().collect();
+        assert_eq!(unique.len(), codes.len());
+        let store = fresh_store().await?;
+        let entry = PendingConfirmation {
+            id: "r-1".into(),
+            channel: ChannelId("qiniu".into()),
+            model: ModelId("gpt-4o-mini".into()),
+            candidate_at: Some(UnixMillis(100)),
+            created_at: UnixMillis(100),
+            reasons: codes.clone(),
+        };
+        pv_ok(store.insert_pending(&entry).await)?;
+        let list = pv_ok(store.pending_confirmations().await)?;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].reasons, codes);
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_is_idempotent_for_a_repeated_candidate_check() -> TestResult {
+    run_pg(async {
+        let (store, _, cand) = seed_price_drop().await?;
+        let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
+        let t = ChangeThreshold::default();
+        let sink = WriteAlertSink::new(Vec::new());
+        let c1 = check("q-1", 200, ok_f, mapped, t);
+        let first_res = store.review_candidate(&c1, &sink).await?;
+        let ReviewOutcome::Queued(first) = first_res else {
+            panic!("expected queued, got {first_res:?}");
+        };
+        assert_eq!(first.id, "q-1");
+        let c2 = check("q-2", 200, ok_f, mapped, t);
+        let second_res = store.review_candidate(&c2, &sink).await?;
+        assert_eq!(second_res, ReviewOutcome::Queued(first));
+        assert_eq!(count(store.pool(), "pending_confirmations").await, 1);
+        assert_eq!(alert_text(sink)?.lines().count(), 1);
+        let sink2 = WriteAlertSink::new(Vec::new());
+        let c300 = selling("c-300", 300, cand.prices);
+        pv_ok(store.insert_candidate(c300).await)?;
+        let c3 = check("q-3", 300, ok_f, mapped, t);
+        let third_res = store.review_candidate(&c3, &sink2).await?;
+        let ReviewOutcome::Queued(third) = third_res else {
+            panic!("expected queued for later candidate, got {third_res:?}");
+        };
+        assert_eq!(third.id, "q-3");
+        assert_eq!(count(store.pool(), "pending_confirmations").await, 2);
+        let other_cand = SellingPriceVersion {
+            model: ModelId("gpt-4o".into()),
+            ..selling("c-other", 200, prices(Currency::Usd, 0, 3, 7))
+        };
+        pv_ok(store.insert_candidate(other_cand).await)?;
+        let other_in = CandidateCheck::new(
+            "q-4".into(),
+            ChannelId("qiniu".into()),
+            ModelId("gpt-4o".into()),
+            UnixMillis(200),
+            ok_f,
+            mapped,
+            t,
+        );
+        let other_res = store.review_candidate(&other_in, &sink2).await?;
+        let ReviewOutcome::Queued(other) = other_res else {
+            panic!("expected queued for other model, got {other_res:?}");
+        };
+        assert_eq!(other.id, "q-4");
+        assert_eq!(count(store.pool(), "pending_confirmations").await, 3);
+        let other_ch_cand = SellingPriceVersion {
+            channel: ChannelId("other".into()),
+            ..selling("c-ch", 200, prices(Currency::Usd, 0, 3, 7))
+        };
+        pv_ok(store.insert_candidate(other_ch_cand).await)?;
+        let other_ch_in = CandidateCheck::new(
+            "q-5".into(),
+            ChannelId("other".into()),
+            ModelId("gpt-4o-mini".into()),
+            UnixMillis(200),
+            ok_f,
+            mapped,
+            t,
+        );
+        let other_ch_res = store.review_candidate(&other_ch_in, &sink2).await?;
+        let ReviewOutcome::Queued(other_ch) = other_ch_res else {
+            panic!("expected queued for other channel, got {other_ch_res:?}");
+        };
+        assert_eq!(other_ch.id, "q-5");
+        assert_eq!(count(store.pool(), "pending_confirmations").await, 4);
+        assert_eq!(alert_text(sink2)?.lines().count(), 3);
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_rejects_a_reused_id_before_deduplicating() -> TestResult {
+    run_pg(async {
+        let (store, _, cand) = seed_price_drop().await?;
+        let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
+        let t = ChangeThreshold::default();
+        let sink = WriteAlertSink::new(Vec::new());
+        let c1 = check("q-1", 200, ok_f, mapped, t);
+        let r1 = store.review_candidate(&c1, &sink).await?;
+        let ReviewOutcome::Queued(first) = r1 else {
+            panic!("expected queued, got {r1:?}");
+        };
+        assert_eq!(first.id, "q-1");
+        let c300 = selling("c-300", 300, cand.prices);
+        pv_ok(store.insert_candidate(c300).await)?;
+        let c2 = check("q-2", 300, ok_f, mapped, t);
+        let r2 = store.review_candidate(&c2, &sink).await?;
+        let ReviewOutcome::Queued(second) = r2 else {
+            panic!("expected queued, got {r2:?}");
+        };
+        assert_eq!(second.id, "q-2");
+        let bad_cases = [
+            (check("q-2", 200, ok_f, mapped, t), "id"),
+            (check("q-1", 300, ok_f, mapped, t), "id"),
+            (check("", 200, ok_f, mapped, t), "empty"),
+            (check("q-\u{0}x", 200, ok_f, mapped, t), "nul"),
+        ];
+        for (input, expected) in bad_cases {
+            let got = store.review_candidate(&input, &sink).await;
+            let Err(PromoteError::Store(err)) = got else {
+                panic!("expected {expected} error, got {got:?}");
+            };
+            assert_eq!(code(&err), expected);
+        }
+        assert_eq!(count(store.pool(), "pending_confirmations").await, 2);
+        assert_eq!(alert_text(sink)?.lines().count(), 2);
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_rechecking_a_promoted_candidate_returns_the_same_version() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let p = prices(Currency::Usd, 5, 3, 7);
+        pv_ok(store.insert_candidate(selling("c-100", 100, p)).await)?;
+        let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
+        let t = ChangeThreshold::default();
+        let sink = WriteAlertSink::new(Vec::new());
+        let c1 = check("q-1", 100, ok_f, mapped, t);
+        let first_res = store.review_candidate(&c1, &sink).await?;
+        let ReviewOutcome::Promoted(first) = first_res else {
+            panic!("expected promoted, got {first_res:?}");
+        };
+        let c2 = check("q-2", 100, ok_f, mapped, t);
+        let second_res = store.review_candidate(&c2, &sink).await?;
+        assert_eq!(second_res, ReviewOutcome::Promoted(first));
+        assert_eq!(pv_ok(store.pending_confirmations().await)?, Vec::new());
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 1);
+        let existing = selling("s-200", 200, p);
+        pv_ok(store.insert_selling(existing).await)?;
+        pv_ok(store.insert_candidate(selling("c-200", 200, p)).await)?;
+        let c3 = check("q-3", 200, ok_f, mapped, t);
+        let got = store.review_candidate(&c3, &sink).await;
+        let Err(PromoteError::Store(err)) = got else {
+            panic!("expected duplicate effective_at error, got {got:?}");
+        };
+        assert_eq!(code(&err), "duplicate");
+        assert_eq!(pv_ok(store.pending_confirmations().await)?, Vec::new());
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 2);
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_keeps_the_error_when_the_candidate_id_is_used_at_another_time() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let p = prices(Currency::Usd, 5, 3, 7);
+        pv_ok(store.insert_candidate(selling("c-100", 100, p)).await)?;
+        pv_ok(store.insert_selling(selling("c-100", 50, p)).await)?;
+        let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
+        let t = ChangeThreshold::default();
+        let sink = WriteAlertSink::new(Vec::new());
+        let input = check("q-1", 100, ok_f, mapped, t);
+        let got = store.review_candidate(&input, &sink).await;
+        let Err(PromoteError::Store(err)) = got else {
+            panic!("expected duplicate id error, got {got:?}");
+        };
+        assert_eq!(code(&err), "id");
+        assert_eq!(pv_ok(store.pending_confirmations().await)?, Vec::new());
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 1);
+        Ok(())
+    })
+}
+
 fn usage(model: &str, input: u64, cached: u64, output: u64) -> ModelUsage {
     ModelUsage {
         model: ModelId(model.into()),
