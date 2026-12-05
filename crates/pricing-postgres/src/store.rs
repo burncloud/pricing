@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::num::NonZeroU64;
 
 use billing::errors::{PriceVersionError, PriceVersionRejection};
 use billing::model::{
@@ -11,6 +12,7 @@ use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::{Row, SqlSafeStr};
 
 use crate::calc::selling_prices;
+use crate::listing::{CatalogEntry, ListingAction, ListingRecord};
 use crate::{ProposeError, StoreError, MIGRATIONS_TABLE};
 
 /// 渠道在该时刻没有任何折扣版本（模型范围与渠道范围都没有）时，候选售价 `discount` 字段写入的标识，表示进价按官网价（折扣 `1/1`）计算。
@@ -122,6 +124,15 @@ const SELECT_PENDING: &str = concat!(
     "SELECT id, channel, model, candidate_at, created_at, reasons ",
     "FROM pending_confirmations ORDER BY created_at, id",
 );
+const INSERT_LISTING: &str = concat!(
+    "INSERT INTO listing_records (channel, model, action, reason, ",
+    "max_output_tokens, acted_at) ",
+    "VALUES ($1, $2, $3, $4, $5, $6)",
+);
+const SELECT_LISTING: &str = concat!(
+    "SELECT channel, model, action, reason, max_output_tokens, acted_at ",
+    "FROM listing_records WHERE channel = $1 ORDER BY id",
+);
 
 /// 渠道售价系数版本。
 ///
@@ -231,6 +242,11 @@ impl PostgresPriceVersions {
                 7,
                 "pending_confirmations",
                 include_str!("../migrations/0007_pending_confirmations.sql"),
+            ),
+            migration(
+                8,
+                "listing_records",
+                include_str!("../migrations/0008_listing_records.sql"),
             ),
         ]);
         migrator.dangerous_set_table_name(MIGRATIONS_TABLE);
@@ -632,6 +648,49 @@ impl PostgresPriceVersions {
             .map(read_pending)
             .collect::<Result<Vec<_>, _>>()
             .map_err(PriceVersionError::Storage)
+    }
+
+    pub(crate) async fn insert_listing(
+        &self,
+        entry: &CatalogEntry,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        texts(&[&entry.channel.0, &entry.model.0, reason])?;
+        let max_output_tokens = fit_i64(entry.max_output_tokens.get())?;
+        let acted_at = clock(entry.at)?;
+        let action = match entry.action {
+            ListingAction::Listed => "listed",
+            ListingAction::Delisted => "delisted",
+        };
+        sqlx::query(INSERT_LISTING)
+            .bind(entry.channel.0.as_str())
+            .bind(entry.model.0.as_str())
+            .bind(action)
+            .bind(reason)
+            .bind(max_output_tokens)
+            .bind(acted_at)
+            .execute(&self.pool)
+            .await
+            .map_err(database)?;
+        Ok(())
+    }
+
+    /// 列出指定渠道的全部上下架记录，按写入顺序（`id` 升序）排列。
+    ///
+    /// # Errors
+    ///
+    /// 渠道为空返回 [`StoreError::Empty`]，含 `NUL` 返回 [`StoreError::Nul`]；读到非法动作、非正数上限、空文本或负时刻返回 [`StoreError::Corrupt`]；数据库失败返回 [`StoreError::Database`]。
+    pub async fn listing_records(
+        &self,
+        channel: &ChannelId,
+    ) -> Result<Vec<ListingRecord>, StoreError> {
+        texts(&[&channel.0])?;
+        let rows = sqlx::query(SELECT_LISTING)
+            .bind(channel.0.as_str())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(database)?;
+        rows.iter().map(read_listing).collect()
     }
 }
 
@@ -1055,6 +1114,26 @@ fn read_pending(row: &sqlx::postgres::PgRow) -> Result<PendingConfirmation, Stor
         candidate_at,
         created_at: read_clock(i64_cell(row, "created_at")?)?,
         reasons,
+    })
+}
+
+fn read_listing(row: &sqlx::postgres::PgRow) -> Result<ListingRecord, StoreError> {
+    let action = match text_required(row, "action")?.as_str() {
+        "listed" => ListingAction::Listed,
+        "delisted" => ListingAction::Delisted,
+        _ => return Err(StoreError::Corrupt),
+    };
+    let raw_limit = read_units(i64_cell(row, "max_output_tokens")?)?;
+    let max_output_tokens = NonZeroU64::new(raw_limit).ok_or(StoreError::Corrupt)?;
+    Ok(ListingRecord {
+        entry: CatalogEntry {
+            channel: ChannelId(text_required(row, "channel")?),
+            model: ModelId(text_required(row, "model")?),
+            action,
+            max_output_tokens,
+            at: read_clock(i64_cell(row, "acted_at")?)?,
+        },
+        reason: text_required(row, "reason")?,
     })
 }
 

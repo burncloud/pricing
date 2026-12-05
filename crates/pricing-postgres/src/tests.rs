@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::num::NonZeroU64;
 
 use billing::errors::{PriceVersionError, PriceVersionRejection};
 use billing::model::{
@@ -12,10 +13,12 @@ use kernel::model::{ChannelId, Currency, ModelId, Money, PlatformId, UnixMillis}
 use pricing_guard::{BlockReason, ChangeThreshold, FetchStatus, MappingStatus, PriceKind};
 
 use crate::{
-    decode_candidate_discount, CalcError, CandidateCheck, CandidateDiscount, PendingConfirmation,
-    PostgresPriceVersions, PromoteError, PromoteOutcome, ProposeError, ReviewOutcome,
-    SaleCoefficientVersion, SellingSnapshot, SnapshotError, SnapshotPriceError, StoreError,
-    WriteAlertSink, MIGRATIONS_TABLE, NO_DISCOUNT_VERSION_ID,
+    decode_candidate_discount, ApplyError, CalcError, CandidateCheck, CandidateDiscount,
+    CatalogEntry, CatalogSink, ListingAction, ListingCandidate, ListingChange, ListingPlan,
+    ListingRecord, PendingConfirmation, PlanError, PostgresPriceVersions, PromoteError,
+    PromoteOutcome, ProposeError, ReviewOutcome, SaleCoefficientVersion, SellingSnapshot,
+    SkipReason, SkippedModel, SnapshotError, SnapshotPriceError, StoreError, WriteAlertSink,
+    MIGRATIONS_TABLE, NO_DISCOUNT_VERSION_ID, REASON_DELISTED, REASON_LISTED,
 };
 
 fn block(future: impl Future<Output = ()>) {
@@ -2555,6 +2558,416 @@ fn selling_snapshot_rejects_missing_zero_and_non_usd_prices() -> TestResult {
             panic!("expected store error, got {bad:?}");
         };
         assert_eq!(code(&err), "empty");
+        Ok(())
+    })
+}
+
+fn qiniu() -> ChannelId {
+    ChannelId("qiniu".into())
+}
+fn mid(name: &str) -> ModelId {
+    ModelId(name.into())
+}
+fn mids(names: &[&str]) -> Vec<ModelId> {
+    names.iter().map(|name| mid(name)).collect()
+}
+fn nz(value: u64) -> NonZeroU64 {
+    NonZeroU64::new(value).expect("nonzero")
+}
+fn cand(model: &str, official: &str, tokens: u64) -> ListingCandidate {
+    ListingCandidate {
+        model: mid(model),
+        official: mid(official),
+        max_output_tokens: nz(tokens),
+    }
+}
+fn c4k(model: &str) -> ListingCandidate {
+    cand(model, model, 4096)
+}
+fn chg(model: &str, action: ListingAction, tokens: u64) -> ListingChange {
+    ListingChange {
+        model: mid(model),
+        action,
+        max_output_tokens: nz(tokens),
+    }
+}
+fn skp(model: &str, reason: SkipReason) -> SkippedModel {
+    SkippedModel {
+        model: mid(model),
+        reason,
+    }
+}
+fn cat_entry(model: &str, action: ListingAction, tokens: u64, at: u64) -> CatalogEntry {
+    CatalogEntry {
+        channel: qiniu(),
+        model: mid(model),
+        action,
+        max_output_tokens: nz(tokens),
+        at: UnixMillis(at),
+    }
+}
+fn std_prices() -> TokenPrices {
+    prices(Currency::Usd, 150_000_000, 75_000_000, 600_000_000)
+}
+async fn put_price(
+    store: &PostgresPriceVersions,
+    model: &str,
+    id: &str,
+    at: u64,
+    prices: TokenPrices,
+) -> Result<(), String> {
+    let row = SellingPriceVersion {
+        model: mid(model),
+        ..selling(id, at, prices)
+    };
+    pv_ok(store.insert_selling(row).await)
+}
+
+struct FakeCatalog {
+    rows: std::sync::Mutex<Vec<CatalogEntry>>,
+    fail_on: Option<&'static str>,
+}
+impl FakeCatalog {
+    fn new(fail_on: Option<&'static str>) -> Self {
+        Self {
+            rows: std::sync::Mutex::new(Vec::new()),
+            fail_on,
+        }
+    }
+    fn callable(&self, model: &str) -> bool {
+        let rows = self.rows.lock().expect("lock");
+        rows.iter()
+            .rev()
+            .find(|entry| entry.model.0 == model)
+            .is_some_and(|entry| entry.action == ListingAction::Listed)
+    }
+    fn writes(&self) -> usize {
+        self.rows.lock().map_or(usize::MAX, |rows| rows.len())
+    }
+    fn entries(&self) -> Vec<CatalogEntry> {
+        self.rows.lock().expect("lock").clone()
+    }
+}
+impl CatalogSink for FakeCatalog {
+    type Error = String;
+    fn apply(&self, entry: &CatalogEntry) -> impl Future<Output = Result<(), String>> + Send {
+        let result = if self.fail_on == Some(entry.model.0.as_str()) {
+            Err("sink failed".to_owned())
+        } else {
+            self.rows
+                .lock()
+                .map(|mut rows| rows.push(entry.clone()))
+                .map_err(|error| error.to_string())
+        };
+        std::future::ready(result)
+    }
+}
+
+fn plan_ok(result: Result<ListingPlan, PlanError>) -> Result<ListingPlan, String> {
+    result.map_err(|error| format!("{error:?}"))
+}
+fn apply_ok<E: std::fmt::Debug>(result: Result<(), ApplyError<E>>) -> Result<(), String> {
+    result.map_err(|error| format!("{error:?}"))
+}
+async fn qplan(
+    store: &PostgresPriceVersions,
+    offered: &[&str],
+    cands: &[ListingCandidate],
+    at: u64,
+) -> Result<ListingPlan, String> {
+    let (ch, off, u) = (qiniu(), mids(offered), UnixMillis(at));
+    plan_ok(store.plan_listing(&ch, &off, cands, u).await)
+}
+async fn qapply(
+    store: &PostgresPriceVersions,
+    cat: &FakeCatalog,
+    plan: &ListingPlan,
+    at: u64,
+) -> Result<(), String> {
+    let (ch, u) = (qiniu(), UnixMillis(at));
+    apply_ok(store.apply_listing(cat, &ch, plan, u).await)
+}
+async fn seed_listed(
+    store: &PostgresPriceVersions,
+    cat: &FakeCatalog,
+    models: &[&str],
+    at: u64,
+) -> Result<(), String> {
+    for model in models {
+        put_price(store, model, &format!("s-{model}"), 100, std_prices()).await?;
+    }
+    let cands: Vec<ListingCandidate> = models.iter().map(|model| c4k(model)).collect();
+    let plan = qplan(store, models, &cands, at).await?;
+    qapply(store, cat, &plan, at).await
+}
+
+#[test]
+fn plan_lists_only_models_with_a_selling_price() -> TestResult {
+    use SkipReason::NoPrice;
+    run_pg(async {
+        let store = fresh_store().await?;
+        put_price(&store, "gpt-a", "s-a", 100, std_prices()).await?;
+        let cand_b = SellingPriceVersion {
+            model: mid("gpt-b"),
+            ..selling("c-b", 100, std_prices())
+        };
+        pv_ok(store.insert_candidate(cand_b).await)?;
+        let cands = [c4k("gpt-a"), c4k("gpt-b"), c4k("gpt-c")];
+        let plan = qplan(&store, &["gpt-a", "gpt-b", "gpt-c"], &cands, 200).await?;
+        assert_eq!(plan.changes, [chg("gpt-a", ListingAction::Listed, 4096)]);
+        let want_skip = [skp("gpt-b", NoPrice), skp("gpt-c", NoPrice)];
+        assert_eq!(plan.skipped, want_skip);
+        let cat = FakeCatalog::new(None);
+        qapply(&store, &cat, &plan, 200).await?;
+        assert!(cat.callable("gpt-a") && !cat.callable("gpt-b") && !cat.callable("gpt-c"));
+        assert_eq!(cat.writes(), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn plan_skips_name_mismatch_and_invalid_prices() -> TestResult {
+    use Currency::{Cny, Usd};
+    use SkipReason::{InvalidPrice, NameDiffers};
+    run_pg(async {
+        let store = fresh_store().await?;
+        put_price(&store, "gpt-a", "s-a", 100, std_prices()).await?;
+        put_price(&store, "gpt-z", "s-z", 100, prices(Usd, 5, 0, 7)).await?;
+        put_price(&store, "gpt-c", "s-c", 100, prices(Cny, 5, 3, 7)).await?;
+        put_price(&store, "gpt-h", "s-h", 100, prices(Usd, 5, 6, 7)).await?;
+        let offered = ["vendor/gpt-a", "gpt-z", "gpt-c", "gpt-h", "gpt-a"];
+        let cands = [
+            cand("vendor/gpt-a", "gpt-a", 10),
+            cand("gpt-z", "gpt-z", 10),
+            cand("gpt-c", "gpt-c", 10),
+            cand("gpt-h", "gpt-h", 10),
+            cand("gpt-a", "gpt-a", 10),
+        ];
+        let plan = qplan(&store, &offered, &cands, 200).await?;
+        let want_skip = [
+            skp("vendor/gpt-a", NameDiffers),
+            skp("gpt-z", InvalidPrice),
+            skp("gpt-c", InvalidPrice),
+            skp("gpt-h", InvalidPrice),
+        ];
+        assert_eq!(plan.skipped, want_skip);
+        assert_eq!(plan.changes, [chg("gpt-a", ListingAction::Listed, 10)]);
+        Ok(())
+    })
+}
+
+#[test]
+fn plan_reads_the_price_at_request_time_for_the_channel_and_aborts_on_store_errors() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        put_price(&store, "gpt-a", "s-a", 200, std_prices()).await?;
+        let cands = [c4k("gpt-a")];
+        let early = qplan(&store, &["gpt-a"], &cands, 199).await?;
+        assert_eq!(early.changes, Vec::new());
+        assert_eq!(early.skipped, [skp("gpt-a", SkipReason::NoPrice)]);
+        let exact = qplan(&store, &["gpt-a"], &cands, 200).await?;
+        assert_eq!(exact.changes, [chg("gpt-a", ListingAction::Listed, 4096)]);
+        assert_eq!(exact.skipped, Vec::new());
+        let (ch, other, off) = (qiniu(), ChannelId("other".into()), mids(&["gpt-a"]));
+        let u200 = UnixMillis(200);
+        let wrong = plan_ok(store.plan_listing(&other, &off, &cands, u200).await)?;
+        assert_eq!(wrong.changes, Vec::new());
+        assert_eq!(wrong.skipped, [skp("gpt-a", SkipReason::NoPrice)]);
+        let bad_c = [cand("", "", 1)];
+        let bad = store.plan_listing(&ch, &off, &bad_c, u200).await;
+        assert!(matches!(bad, Err(PlanError::Price(SnapshotError::Store(_)))));
+        let empty = ChannelId(String::new());
+        let bad_ch = store.plan_listing(&empty, &off, &cands, u200).await;
+        assert!(matches!(bad_ch, Err(PlanError::Store(StoreError::Empty))));
+        assert_eq!(store.listing_records(&ch).await?, Vec::new());
+        Ok(())
+    })
+}
+
+#[test]
+fn apply_writes_the_catalog_then_the_record_with_time_and_reason() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let cat = FakeCatalog::new(None);
+        seed_listed(&store, &cat, &["gpt-a"], 200).await?;
+        let want = cat_entry("gpt-a", ListingAction::Listed, 4096, 200);
+        assert_eq!(cat.entries(), [want.clone()]);
+        let record = ListingRecord {
+            entry: want,
+            reason: "mapped_with_price".to_owned(),
+        };
+        assert_eq!(store.listing_records(&qiniu()).await?, [record]);
+        assert_eq!(REASON_LISTED, "mapped_with_price");
+        assert_eq!(REASON_DELISTED, "removed_from_channel");
+        let other = ChannelId("other".into());
+        assert_eq!(store.listing_records(&other).await?, Vec::new());
+        let r_empty = store.listing_records(&ChannelId(String::new())).await;
+        assert!(matches!(r_empty, Err(StoreError::Empty)));
+        let r_nul = store.listing_records(&ChannelId("a\0b".into())).await;
+        assert!(matches!(r_nul, Err(StoreError::Nul)));
+        Ok(())
+    })
+}
+
+#[test]
+fn plan_is_idempotent_and_relists_when_the_limit_changes() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let cat = FakeCatalog::new(None);
+        seed_listed(&store, &cat, &["gpt-a"], 200).await?;
+        let p2 = qplan(&store, &["gpt-a"], &[c4k("gpt-a")], 300).await?;
+        assert_eq!((p2.changes.len(), p2.skipped.len()), (0, 0));
+        qapply(&store, &cat, &p2, 300).await?;
+        assert_eq!(cat.writes(), 1);
+        assert_eq!(store.listing_records(&qiniu()).await?.len(), 1);
+        let p3 = qplan(&store, &["gpt-a"], &[cand("gpt-a", "gpt-a", 8192)], 400).await?;
+        assert_eq!(p3.changes, [chg("gpt-a", ListingAction::Listed, 8192)]);
+        qapply(&store, &cat, &p3, 400).await?;
+        let records = store.listing_records(&qiniu()).await?;
+        assert_eq!(records.len(), 2);
+        let want = ListingRecord {
+            entry: cat_entry("gpt-a", ListingAction::Listed, 8192, 400),
+            reason: REASON_LISTED.to_owned(),
+        };
+        assert_eq!(records[1], want);
+        Ok(())
+    })
+}
+
+#[test]
+fn plan_delists_models_gone_from_the_channel_list_and_relists_them_when_back() -> TestResult {
+    use ListingAction::{Delisted, Listed};
+    run_pg(async {
+        let store = fresh_store().await?;
+        let cat = FakeCatalog::new(None);
+        seed_listed(&store, &cat, &["gpt-a", "gpt-b"], 200).await?;
+        let only_a = [c4k("gpt-a")];
+        let p2 = qplan(&store, &["gpt-a"], &only_a, 300).await?;
+        assert_eq!(p2.changes, [chg("gpt-b", Delisted, 4096)]);
+        qapply(&store, &cat, &p2, 300).await?;
+        assert!(!cat.callable("gpt-b") && cat.callable("gpt-a"));
+        let recs = store.listing_records(&qiniu()).await?;
+        let last_b = recs
+            .iter()
+            .rfind(|rec| rec.entry.model == mid("gpt-b"))
+            .expect("gpt-b");
+        let want_b = ListingRecord {
+            entry: cat_entry("gpt-b", Delisted, 4096, 300),
+            reason: REASON_DELISTED.to_owned(),
+        };
+        assert_eq!(last_b, &want_b);
+        let p3 = qplan(&store, &["gpt-a"], &only_a, 400).await?;
+        assert_eq!(p3.changes, Vec::new());
+        let both = [c4k("gpt-a"), c4k("gpt-b")];
+        let p4 = qplan(&store, &["gpt-a", "gpt-b"], &both, 500).await?;
+        assert_eq!(p4.changes, [chg("gpt-b", Listed, 4096)]);
+        qapply(&store, &cat, &p4, 500).await?;
+        assert!(cat.callable("gpt-b"));
+        let actions_b: Vec<ListingAction> = store
+            .listing_records(&qiniu())
+            .await?
+            .into_iter()
+            .filter(|rec| rec.entry.model == mid("gpt-b"))
+            .map(|rec| rec.entry.action)
+            .collect();
+        assert_eq!(actions_b, [Listed, Delisted, Listed]);
+        Ok(())
+    })
+}
+
+#[test]
+fn plan_does_not_mass_delist_and_keeps_listed_offered_models() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let cat = FakeCatalog::new(None);
+        seed_listed(&store, &cat, &["gpt-a"], 200).await?;
+        let empty = qplan(&store, &[], &[], 300).await?;
+        assert_eq!((empty.changes.len(), empty.skipped.len()), (0, 0));
+        let partial = qplan(&store, &["gpt-a", "gpt-b"], &[c4k("gpt-b")], 300).await?;
+        assert_eq!(partial.changes, Vec::new());
+        assert_eq!(partial.skipped, [skp("gpt-b", SkipReason::NoPrice)]);
+        Ok(())
+    })
+}
+
+#[test]
+fn apply_stops_at_a_sink_failure_and_the_next_plan_resumes() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        put_price(&store, "gpt-a", "s-a", 100, std_prices()).await?;
+        put_price(&store, "gpt-b", "s-b", 100, std_prices()).await?;
+        let cands = [c4k("gpt-a"), c4k("gpt-b")];
+        let p1 = qplan(&store, &["gpt-a", "gpt-b"], &cands, 200).await?;
+        let (ch, cat1, u200) = (qiniu(), FakeCatalog::new(Some("gpt-b")), UnixMillis(200));
+        let err = store.apply_listing(&cat1, &ch, &p1, u200).await;
+        assert!(matches!(err, Err(ApplyError::Sink(_))));
+        assert_eq!(store.listing_records(&ch).await?.len(), 1);
+        assert!(cat1.callable("gpt-a") && !cat1.callable("gpt-b"));
+        let cat2 = FakeCatalog::new(None);
+        let p2 = qplan(&store, &["gpt-a", "gpt-b"], &cands, 300).await?;
+        assert_eq!(p2.changes, [chg("gpt-b", ListingAction::Listed, 4096)]);
+        qapply(&store, &cat2, &p2, 300).await?;
+        assert_eq!(store.listing_records(&ch).await?.len(), 2);
+        assert_eq!(cat2.writes(), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn apply_validates_everything_before_writing() -> TestResult {
+    use StoreError::{ClockOutOfRange, MinorOutOfRange};
+    run_pg(async {
+        let store = fresh_store().await?;
+        let (ch, cat, u200) = (qiniu(), FakeCatalog::new(None), UnixMillis(200));
+        let bad = ListingPlan {
+            changes: vec![
+                chg("gpt-a", ListingAction::Listed, 4096),
+                chg("gpt-b", ListingAction::Listed, u64::MAX),
+            ],
+            skipped: Vec::new(),
+        };
+        let err_l = store.apply_listing(&cat, &ch, &bad, u200).await;
+        assert!(matches!(err_l, Err(ApplyError::Store(MinorOutOfRange))));
+        assert_eq!(cat.writes(), 0);
+        assert_eq!(store.listing_records(&ch).await?, Vec::new());
+        let ok = ListingPlan {
+            changes: vec![chg("gpt-a", ListingAction::Listed, 4096)],
+            skipped: Vec::new(),
+        };
+        let too_big = UnixMillis(above_i64());
+        let err_c = store.apply_listing(&cat, &ch, &ok, too_big).await;
+        assert!(matches!(err_c, Err(ApplyError::Store(ClockOutOfRange))));
+        assert_eq!(cat.writes(), 0);
+        assert_eq!(store.listing_records(&ch).await?, Vec::new());
+        Ok(())
+    })
+}
+
+#[test]
+fn listing_records_are_insert_only() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let cat = FakeCatalog::new(None);
+        seed_listed(&store, &cat, &["gpt-a"], 200).await?;
+        reject_table(store.pool(), "listing_records", "1").await;
+        assert_eq!(count(store.pool(), "listing_records").await, 1);
+        let prefix = concat!(
+            "INSERT INTO listing_records (channel, model, action, reason, ",
+            "max_output_tokens, acted_at) VALUES ",
+        );
+        for values in [
+            "('qiniu', 'm', 'paused', 'r', 10, 1)",
+            "('qiniu', 'm', 'listed', 'r', 0, 1)",
+            "('qiniu', 'm', 'listed', '', 10, 1)",
+        ] {
+            let sql = format!("{prefix}{values}");
+            let err = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(store.pool())
+                .await
+                .expect_err("check");
+            assert!(matches!(err, sqlx::Error::Database(_)));
+        }
+        assert_eq!(count(store.pool(), "listing_records").await, 1);
         Ok(())
     })
 }

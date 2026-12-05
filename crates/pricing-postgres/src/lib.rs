@@ -1,7 +1,8 @@
-//! 价格版本的 Postgres 存储。官网价、渠道折扣、渠道售价系数、售价和候选售价只插入，按时刻查询当时生效的版本；候选售价与生效售价分表，结算读不到候选。候选售价经 pricing-guard 检查后转生效，确认入口缺价或零价一律拒绝。被拦截的候选写入待确认队列（只插入）并写出结构化告警，见 `review_candidate`。按（渠道、模型、请求时刻）冻结生效售价快照，快照可同步计价，缺价、零价、非 USD 一律拒绝，见 `selling_snapshot`。
+//! 价格版本的 Postgres 存储。官网价、渠道折扣、渠道售价系数、售价和候选售价只插入，按时刻查询当时生效的版本；候选售价与生效售价分表，结算读不到候选。候选售价经 pricing-guard 检查后转生效，确认入口缺价或零价一律拒绝。被拦截的候选写入待确认队列（只插入）并写出结构化告警，见 `review_candidate`。按（渠道、模型、请求时刻）冻结生效售价快照，快照可同步计价，缺价、零价、非 USD 一律拒绝，见 `selling_snapshot`。模型上架与下架：按映射结果和生效售价计算上下架计划，经 `CatalogSink` 写目录，并把每次上下架（时间、原因、上限）写进只插入的 `listing_records`。
 
 pub mod calc;
 mod error;
+mod listing;
 mod promote;
 mod queue;
 mod snapshot;
@@ -14,6 +15,10 @@ mod tests;
 
 pub use calc::{selling_prices, CalcError};
 pub use error::{PromoteError, ProposeError, StoreError};
+pub use listing::{
+    ApplyError, CatalogEntry, CatalogSink, ListingAction, ListingCandidate, ListingChange,
+    ListingPlan, ListingRecord, PlanError, SkipReason, SkippedModel, REASON_DELISTED, REASON_LISTED,
+};
 pub use promote::PromoteOutcome;
 pub use queue::{
     format_alert, AlertSink, CandidateCheck, PendingConfirmation, ReviewOutcome, WriteAlertSink,
