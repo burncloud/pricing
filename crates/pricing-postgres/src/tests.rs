@@ -1711,7 +1711,7 @@ fn propose_selling_rejects_errors_without_writing() -> TestResult {
                 PriceVersionRejection::NoEffectiveVersion
             )))
         ));
-        let o_zero = official("o-zero", 100, prices(Currency::Usd, 1_000, 0, 2_000));
+        let o_zero = official("o-zero", 100, prices(Currency::Usd, 1_000, 1_000, 0));
         pv_ok(store.insert_official(o_zero).await)?;
         let r_zero = propose_at(&store, "qiniu", full, 100, "c-zero").await;
         assert!(matches!(
@@ -2294,12 +2294,12 @@ fn confirm_candidate_still_rejects_missing_or_zero_price() -> TestResult {
         let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
         let (u100, u300, u400) = (UnixMillis(100), UnixMillis(300), UnixMillis(400));
         assert_no_cand(store.confirm_candidate(&ch, &m, u100, u100).await);
-        let z1 = selling("c-zero", 300, prices(Currency::Usd, 5, 0, 7));
+        let z1 = selling("c-zero", 300, prices(Currency::Usd, 5, 3, 0));
         let z2 = selling("c-zero2", 400, prices(Currency::Usd, 0, 3, 0));
         pv_ok(store.insert_candidate(z1).await)?;
         pv_ok(store.insert_candidate(z2).await)?;
         let zero = |kind| BlockReason::ZeroPrice { kind };
-        let zc = vec![zero(PriceKind::CachedInput)];
+        let zc = vec![zero(PriceKind::Output)];
         let zb = vec![zero(PriceKind::Input), zero(PriceKind::Output)];
         for (u, want) in [(u300, zc.clone()), (u400, zb)] {
             let res = store.confirm_candidate(&ch, &m, u, u).await;
@@ -2471,7 +2471,7 @@ fn review_candidate_queues_missing_and_zero_price_and_confirm_still_rejects() ->
             reasons: vec!["missing_price".into()],
         };
         assert_eq!(got_miss, ReviewOutcome::Queued(want_miss.clone()));
-        let zero = selling("c-zero", 300, prices(Currency::Usd, 5, 0, 7));
+        let zero = selling("c-zero", 300, prices(Currency::Usd, 5, 3, 0));
         pv_ok(store.insert_candidate(zero).await)?;
         let c_zero = check("q-5", 300, ok_f, mapped, t);
         let got_zero = store.review_candidate(&c_zero, &sink).await?;
@@ -2481,7 +2481,7 @@ fn review_candidate_queues_missing_and_zero_price_and_confirm_still_rejects() ->
             model: m.clone(),
             candidate_at: Some(UnixMillis(300)),
             created_at: UnixMillis(300),
-            reasons: vec!["zero_price:cached_input".into()],
+            reasons: vec!["zero_price:output".into()],
         };
         assert_eq!(got_zero, ReviewOutcome::Queued(want_zero.clone()));
         let u300 = UnixMillis(300);
@@ -2490,7 +2490,7 @@ fn review_candidate_queues_missing_and_zero_price_and_confirm_still_rejects() ->
             panic!("expected rejected, got {res:?}");
         };
         let want_reason = BlockReason::ZeroPrice {
-            kind: PriceKind::CachedInput,
+            kind: PriceKind::Output,
         };
         assert_eq!(reasons, vec![want_reason]);
         assert_eq!(count(store.pool(), "selling_price_versions").await, 0);
@@ -2501,9 +2501,55 @@ fn review_candidate_queues_missing_and_zero_price_and_confirm_still_rejects() ->
             "model=\"gpt-4o-mini\" at=500 candidate_at=none reasons=\"missing_price\"\n",
             "event=\"price_confirmation_pending\" id=\"q-5\" channel=\"qiniu\" ",
             "model=\"gpt-4o-mini\" at=300 candidate_at=300 ",
-            "reasons=\"zero_price:cached_input\"\n",
+            "reasons=\"zero_price:output\"\n",
         );
         assert_eq!(alert_text(sink)?, want_log);
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_promotes_a_missing_cache_price_but_queues_a_vanished_one() -> TestResult {
+    run_pg(async {
+        let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
+        let t = ChangeThreshold::default();
+        let sink = WriteAlertSink::new(Vec::new());
+        let first = fresh_store().await?;
+        let none = selling("c-none", 300, prices(Currency::Usd, 5, 0, 7));
+        pv_ok(first.insert_candidate(none.clone()).await)?;
+        let got = first
+            .review_candidate(&check("q-1", 300, ok_f, mapped, t), &sink)
+            .await?;
+        assert_eq!(got, ReviewOutcome::Promoted(none));
+        let (ch, m, u300) = (
+            ChannelId("qiniu".into()),
+            ModelId("gpt-4o-mini".into()),
+            300,
+        );
+        let frozen = first.selling_snapshot(&ch, &m, UnixMillis(u300)).await?;
+        assert_eq!(
+            units(&frozen, &usage("gpt-4o-mini", 4_000_000, 1_000_000, 0)),
+            Ok(25)
+        );
+        let second = fresh_store().await?;
+        pv_ok(
+            second
+                .insert_selling(selling("s-100", 100, prices(Currency::Usd, 5, 3, 7)))
+                .await,
+        )?;
+        let vanished = selling("c-200", 200, prices(Currency::Usd, 5, 0, 7));
+        pv_ok(second.insert_candidate(vanished).await)?;
+        let got = second
+            .review_candidate(&check("q-2", 200, ok_f, mapped, t), &sink)
+            .await?;
+        let ReviewOutcome::Queued(queued) = got else {
+            panic!("expected queued, got {got:?}");
+        };
+        assert_eq!(queued.reasons, vec!["zero_price:cached_input".to_string()]);
+        let human = second
+            .confirm_candidate(&ch, &m, UnixMillis(200), UnixMillis(200))
+            .await?;
+        assert_eq!(human.prices.cached_input.minor_units, 0);
         Ok(())
     })
 }
@@ -2847,6 +2893,23 @@ fn snapshot_prices_match_the_known_vectors() -> TestResult {
 }
 
 #[test]
+fn snapshot_without_a_cache_price_bills_cached_tokens_at_the_input_price() -> TestResult {
+    let without = snap(prices(Currency::Usd, 150_000_000, 0, 600_000_000))?;
+    let with = snap(prices(Currency::Usd, 150_000_000, 150_000_000, 600_000_000))?;
+    for use_case in [
+        usage("gpt-4o-mini", 40, 60, 0),
+        usage("gpt-4o-mini", 3, 7, 5),
+    ] {
+        assert_eq!(units(&without, &use_case), units(&with, &use_case));
+    }
+    assert_eq!(
+        units(&without, &usage("gpt-4o-mini", 40, 60, 0)),
+        Ok(15_000)
+    );
+    Ok(())
+}
+
+#[test]
 fn snapshot_rounds_up_once_for_the_whole_amount() -> TestResult {
     let s = snap(prices(Currency::Usd, 500_000, 500_000, 1))?;
     assert_eq!(units(&s, &usage("gpt-4o-mini", 1, 1, 0)), Ok(1));
@@ -2896,14 +2959,14 @@ fn snapshot_rejects_zero_and_non_usd_prices_and_cached_above_input() -> TestResu
     };
     let z_in = snap(prices(Currency::Usd, 0, 5, 7));
     assert!(matches!(z_in, Err(ZeroPrice(Input))));
-    let z_ca = snap(prices(Currency::Usd, 9, 0, 7));
-    assert!(matches!(z_ca, Err(ZeroPrice(CachedInput))));
+    let no_cache = snap(prices(Currency::Usd, 9, 0, 7))?;
+    assert_eq!(no_cache.version().prices.cached_input.minor_units, 0);
     let z_out = snap(prices(Currency::Usd, 9, 5, 0));
     assert!(matches!(z_out, Err(ZeroPrice(Output))));
     let z_in_ca = snap(prices(Currency::Usd, 0, 0, 7));
     assert!(matches!(z_in_ca, Err(ZeroPrice(Input))));
     let z_ca_out = snap(prices(Currency::Usd, 9, 0, 0));
-    assert!(matches!(z_ca_out, Err(ZeroPrice(CachedInput))));
+    assert!(matches!(z_ca_out, Err(ZeroPrice(Output))));
     let n_in = snap(tp(cny(9), usd(5), usd(7)));
     assert!(matches!(n_in, Err(NotUsd(Input))));
     let n_ca = snap(tp(usd(9), cny(5), usd(7)));
@@ -2998,7 +3061,7 @@ fn selling_snapshot_never_reads_candidates_until_they_are_promoted() -> TestResu
 
 #[test]
 fn selling_snapshot_rejects_missing_zero_and_non_usd_prices() -> TestResult {
-    use pricing_guard::PriceKind::{CachedInput, Input};
+    use pricing_guard::PriceKind::{Input, Output};
 
     use crate::SnapshotError::{NoPrice, NotUsd, Store, ZeroPrice};
 
@@ -3012,10 +3075,10 @@ fn selling_snapshot_rejects_missing_zero_and_non_usd_prices() -> TestResult {
         pv_ok(store.insert_candidate(cand).await)?;
         let only_cand = store.selling_snapshot(&ch, &m, u100).await;
         assert!(matches!(only_cand, Err(NoPrice)));
-        let zero = selling("s-zero", 100, prices(Currency::Usd, 5, 0, 7));
+        let zero = selling("s-zero", 100, prices(Currency::Usd, 5, 3, 0));
         pv_ok(store.insert_selling(zero).await)?;
         let got_zero = store.selling_snapshot(&ch, &m, u100).await;
-        assert!(matches!(got_zero, Err(ZeroPrice(CachedInput))));
+        assert!(matches!(got_zero, Err(ZeroPrice(Output))));
         assert_eq!(count(store.pool(), "selling_price_versions").await, 1);
 
         let cny_store = fresh_store().await?;
@@ -3341,7 +3404,7 @@ fn plan_skips_name_mismatch_and_invalid_prices() -> TestResult {
     run_pg(async {
         let store = fresh_store().await?;
         put_price(&store, "gpt-a", "s-a", 100, std_prices()).await?;
-        put_price(&store, "gpt-z", "s-z", 100, prices(Usd, 5, 0, 7)).await?;
+        put_price(&store, "gpt-z", "s-z", 100, prices(Usd, 5, 3, 0)).await?;
         put_price(&store, "gpt-c", "s-c", 100, prices(Cny, 5, 3, 7)).await?;
         put_price(&store, "gpt-h", "s-h", 100, prices(Usd, 5, 6, 7)).await?;
         let offered = ["vendor/gpt-a", "gpt-z", "gpt-c", "gpt-h", "gpt-a"];
@@ -3361,6 +3424,18 @@ fn plan_skips_name_mismatch_and_invalid_prices() -> TestResult {
         ];
         assert_eq!(plan.skipped, want_skip);
         assert_eq!(plan.changes, [chg("gpt-a", ListingAction::Listed, 10)]);
+        Ok(())
+    })
+}
+
+#[test]
+fn plan_lists_a_model_whose_price_has_no_cache_price() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        put_price(&store, "gpt-n", "s-n", 100, prices(Currency::Usd, 5, 0, 7)).await?;
+        let plan = qplan(&store, &["gpt-n"], &[cand("gpt-n", "gpt-n", 10)], 200).await?;
+        assert_eq!(plan.changes, [chg("gpt-n", ListingAction::Listed, 10)]);
+        assert_eq!(plan.skipped, Vec::new());
         Ok(())
     })
 }

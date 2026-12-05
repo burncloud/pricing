@@ -1,7 +1,7 @@
 //! 渠道售价纯计算。
 //!
 //! 售价 = 官网 token 单价 × 渠道售价系数；进价 = 官网单价 × 渠道折扣；售价低于进价拒绝。
-//! 输入、缓存输入、输出三类单价分别计算。全程使用整数纳单位（`10^-9`）与 `u128` 中间乘法，向下取整可能少收，因此统一向上取整到 1 纳单位。
+//! 输入、缓存输入、输出三类单价分别计算；官网缓存输入单价为 0 表示没有缓存价（T-0068），售价的缓存输入单价仍为 0。全程使用整数纳单位（`10^-9`）与 `u128` 中间乘法，向下取整可能少收，因此统一向上取整到 1 纳单位。
 
 use billing::model::{DiscountRatio, TokenPrices};
 use kernel::model::Money;
@@ -9,7 +9,7 @@ use kernel::model::Money;
 /// 售价计算失败。
 ///
 /// `ZeroDenominator` 是售价系数或渠道折扣的分母为 0。`ZeroNumerator` 是售价系数分子为 0。
-/// `ZeroSellingPrice` 是任一类算出的售价为 0（含官网价任一类为 0）。
+/// `ZeroSellingPrice` 是输入或输出算出的售价为 0（含官网价为 0）；官网缓存输入单价为 0 表示没有缓存价，不算。
 /// `MixedCurrency` 是官网价三类单价的币种不一致。
 /// `Overflow` 是中间 `u128` 乘法溢出或结果超出 `i64` 纳单位上限。
 /// `BelowCost` 是售价低于进价（渠道售价系数低于渠道折扣）。
@@ -40,7 +40,7 @@ pub enum CalcError {
 ///
 /// 售价系数或渠道折扣的分母为 0 返回 [`CalcError::ZeroDenominator`]；售价系数分子为 0 返回 [`CalcError::ZeroNumerator`]；
 /// 官网价三类币种不一致返回 [`CalcError::MixedCurrency`]；售价低于进价返回 [`CalcError::BelowCost`]；
-/// 任一类算出的售价为 0（含官网价为 0）返回 [`CalcError::ZeroSellingPrice`]；
+/// 输入或输出算出的售价为 0（含官网价为 0）返回 [`CalcError::ZeroSellingPrice`]；官网缓存输入单价为 0 表示没有缓存价，售价的缓存输入单价同为 0，不报错；
 /// 中间 `u128` 乘法溢出或结果超出 `i64::MAX` 纳单位返回 [`CalcError::Overflow`]。
 pub fn selling_prices(
     official: TokenPrices,
@@ -73,7 +73,10 @@ pub fn selling_prices(
         },
         cached_input: Money {
             currency,
-            minor_units: scale_unit(official.cached_input.minor_units, coefficient)?,
+            minor_units: match official.cached_input.minor_units {
+                0 => 0,
+                units => scale_unit(units, coefficient)?,
+            },
         },
         output: Money {
             currency,
@@ -154,6 +157,19 @@ mod tests {
     }
 
     #[test]
+    fn missing_cache_price_stays_missing_in_the_selling_price() {
+        let official = usd(1_000, 0, 2_000);
+        assert_eq!(
+            selling_prices(official, ratio(11, 10), ratio(1, 1)),
+            Ok(usd(1_100, 0, 2_200))
+        );
+        assert_eq!(
+            selling_prices(usd(1_000, 1, 2_000), ratio(1, 2), ratio(1, 2)),
+            Ok(usd(500, 1, 1_000))
+        );
+    }
+
+    #[test]
     fn selling_prices_table_below_cost_and_rejections() {
         let valid = usd(1_000, 1_000, 1_000);
         let mut mixed_cached = valid;
@@ -165,7 +181,6 @@ mod tests {
         let nine_tenths = ratio(9, 10);
         let eight_tenths = ratio(8, 10);
         let zero_in = usd(0, 1_000, 1_000);
-        let zero_cached = usd(1_000, 0, 1_000);
         let zero_out = usd(1_000, 1_000, 0);
         let at_max = usd(max_i64, 1_000, 1_000);
         let u64_max = usd(u64::MAX, 1_000, 1_000);
@@ -177,7 +192,6 @@ mod tests {
             (valid, ratio(0, 10), nine_tenths, CalcError::ZeroNumerator),
             (valid, ratio(0, 10), ratio(0, 10), CalcError::ZeroNumerator),
             (zero_in, full, nine_tenths, CalcError::ZeroSellingPrice),
-            (zero_cached, full, nine_tenths, CalcError::ZeroSellingPrice),
             (zero_out, full, nine_tenths, CalcError::ZeroSellingPrice),
             (mixed_cached, full, nine_tenths, CalcError::MixedCurrency),
             (mixed_output, full, nine_tenths, CalcError::MixedCurrency),
