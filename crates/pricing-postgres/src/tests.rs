@@ -2580,6 +2580,40 @@ fn selling_snapshot_rejects_missing_zero_and_non_usd_prices() -> TestResult {
 }
 
 #[test]
+fn selling_snapshot_maps_unreadable_inputs_to_no_price() -> TestResult {
+    use crate::SnapshotError::{NoPrice, Store};
+
+    run_pg(async {
+        let store = fresh_store().await?;
+        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
+        let (ech, em) = (ChannelId(String::new()), ModelId(String::new()));
+        let (nch, nm) = (ChannelId("q\0x".into()), ModelId("g\0x".into()));
+        let (u100, umax) = (UnixMillis(100), UnixMillis(u64::MAX));
+        for (c, model, at) in [
+            (&nch, &m, u100),
+            (&ch, &nm, u100),
+            (&ech, &nm, u100),
+            (&nch, &em, u100),
+            (&nch, &nm, u100),
+            (&ech, &em, u100),
+            (&ch, &m, umax),
+            (&ch, &m, UnixMillis(above_i64())),
+        ] {
+            let got = store.selling_snapshot(c, model, at).await;
+            assert!(matches!(got, Err(NoPrice)));
+        }
+        for (c, model, at) in [(&ech, &m, u100), (&ech, &m, umax), (&ch, &em, u100)] {
+            let got = store.selling_snapshot(c, model, at).await;
+            let Err(Store(err)) = got else {
+                panic!("expected store error, got {got:?}");
+            };
+            assert_eq!(code(&err), "empty");
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn selling_table_lists_the_latest_effective_price_per_model_in_byte_order() -> TestResult {
     run_pg(async {
         let store = fresh_store().await?;
