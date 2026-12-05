@@ -4370,19 +4370,74 @@ fn migration_0011_backfills_cost_from_official_and_discount() -> TestResult {
             .await;
         assert!(update.is_err(), "update trigger must be back on");
 
-        let orphan = fresh_store().await?;
-        rewind(orphan.pool()).await?;
-        old_row(
-            orphan.pool(),
-            "selling_price_versions",
-            ("s-x", 100, "o-missing", "d-9"),
-        )
-        .await?;
-        let failed = sqlx::raw_sql(MIG_0011).execute(orphan.pool()).await;
-        let Err(sqlx::Error::Database(db)) = failed else {
-            panic!("expected NOT NULL failure, got {failed:?}");
-        };
-        assert_eq!(db.code().as_deref(), Some("23502"));
+        for (id, official_id, discount_id) in
+            [("s-x", "o-missing", "d-9"), ("s-y", "o-100", "d-missing")]
+        {
+            let broken = fresh_store().await?;
+            let pool = broken.pool();
+            let off = official("o-100", 100, prices(Currency::Usd, 1_000, 101, 4_001));
+            pv_ok(broken.insert_official(off).await)?;
+            pv_ok(
+                broken
+                    .insert_discount(discount("d-9", DiscountScope::Channel, 100, 9))
+                    .await,
+            )?;
+            sqlx::query("DELETE FROM _pricing_sqlx_migrations WHERE version = 11")
+                .execute(pool)
+                .await?;
+            rewind(pool).await?;
+            old_row(
+                pool,
+                "selling_price_versions",
+                (id, 100, official_id, discount_id),
+            )
+            .await?;
+            let orphans = |kind: &str| {
+                let (table, source) = match kind {
+                    "official" => ("official_price_versions", "s.official"),
+                    _ => ("discount_versions", "s.discount"),
+                };
+                let skip = if kind == "official" {
+                    ""
+                } else {
+                    " AND s.discount <> 'pricing:no-discount'"
+                };
+                format!(
+                    "SELECT s.id FROM selling_price_versions s WHERE NOT EXISTS (SELECT 1 FROM {table} t WHERE t.id = {source}){skip}"
+                )
+            };
+            let kind = if official_id == "o-missing" {
+                "official"
+            } else {
+                "discount"
+            };
+            assert_eq!(scalar(pool, &orphans(kind)).await, id);
+
+            let Err(StoreError::Migrate(error)) = broken.migrate().await else {
+                panic!("expected a failed migration");
+            };
+            let sqlx::migrate::MigrateError::ExecuteMigration(sqlx::Error::Database(db), 11) =
+                *error
+            else {
+                panic!("expected migration 11 to fail in the database, got {error:?}");
+            };
+            assert_eq!(db.code().as_deref(), Some("23502"));
+            let version = "SELECT max(version)::text FROM _pricing_sqlx_migrations";
+            assert_eq!(scalar(pool, version).await, "10");
+            let added = "SELECT count(*)::text FROM information_schema.columns WHERE table_schema = current_schema() AND starts_with(column_name, 'cost_')";
+            assert_eq!(scalar(pool, added).await, "0");
+            let triggers = "SELECT tgname::text || ':' || tgenabled::text FROM pg_trigger WHERE tgrelid IN ('selling_price_versions'::regclass, 'selling_candidate_versions'::regclass) AND tgname LIKE '%reject_update' ORDER BY tgname";
+            assert_eq!(
+                scalar(pool, triggers).await,
+                "selling_candidate_versions_reject_update:O|selling_price_versions_reject_update:O"
+            );
+            let rows =
+                "SELECT id || ',' || official || ',' || discount FROM selling_price_versions";
+            assert_eq!(
+                scalar(pool, rows).await,
+                format!("{id},{official_id},{discount_id}")
+            );
+        }
         Ok(())
     })
 }

@@ -246,7 +246,7 @@ impl PostgresPriceVersions {
     ///
     /// 对已有 `pending_confirmations` 表的库执行迁移 0009（`pending_candidate_unique`）前，须先确认 `SELECT channel, model, candidate_at, count(*) FROM pending_confirmations WHERE candidate_at IS NOT NULL GROUP BY 1, 2, 3 HAVING count(*) > 1;` 返回空；若已有重复，迁移预检会报错中止且不会自动删改存量行，应先停下由人工决定如何处理后再迁移。
     ///
-    /// 迁移 0011（`selling_cost`）给 `selling_price_versions` 和 `selling_candidate_versions` 加进价列，存量行按所记官网价版本 × 折扣版本（`pricing:no-discount` 按 `1/1`）向上取整回填；执行前须先确认 `SELECT id FROM selling_price_versions s WHERE NOT EXISTS (SELECT 1 FROM official_price_versions o WHERE o.id = s.official);`（候选表同理）返回空，否则迁移会因 `NOT NULL` 失败且不改存量行。
+    /// 迁移 0011（`selling_cost`）给 `selling_price_versions` 和 `selling_candidate_versions` 加进价列，存量行按所记官网价版本 × 折扣版本（`pricing:no-discount` 按 `1/1`）向上取整回填；执行前须先确认 `SELECT id FROM selling_price_versions s WHERE NOT EXISTS (SELECT 1 FROM official_price_versions o WHERE o.id = s.official);`（候选表同理）返回空，并确认 `SELECT id FROM selling_price_versions s WHERE NOT EXISTS (SELECT 1 FROM discount_versions d WHERE d.id = s.discount) AND s.discount <> 'pricing:no-discount';`（候选表同理）也返回空，即所记官网价版本和折扣版本都还在（`pricing:no-discount` 不在 `discount_versions` 里，要排除）。任一缺失，回填后进价列仍为 `NULL`，迁移会在 `SET NOT NULL` 时以 `23502` 失败；迁移在事务里执行，失败整体回滚，存量行、列和触发器都不变，补齐缺失版本后可重新迁移。
     ///
     /// # Errors
     ///
