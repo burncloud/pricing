@@ -8,8 +8,8 @@ publish.workspace = true
 description = "价格异常检测纯逻辑判定：抓取失败、映射失败、缺新价、零价、币种不一致与价格突变拦截。"
 
 [dependencies]
-billing = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
-kernel = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
+billing = { git = "https://github.com/burncloud/next", rev = "7161c0898596da1ed42aae62af65b3575393652a", version = "=0.8.0" }
+kernel = { git = "https://github.com/burncloud/next", rev = "7161c0898596da1ed42aae62af65b3575393652a", version = "=0.8.0" }
 thiserror = "=2.0.21"
 
 [lints]

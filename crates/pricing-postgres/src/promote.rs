@@ -65,11 +65,11 @@ impl PostgresPriceVersions {
     ) -> Result<CandidateDecision, PromoteError> {
         let candidate = self.exact_candidate(channel, model, at).await?;
         let previous = match self.selling_at(channel, model, at).await {
-            Ok(version) => Some(version.prices),
+            Ok(version) => Some(version.selling),
             Err(PriceVersionError::Rejected(PriceVersionRejection::NoEffectiveVersion)) => None,
             Err(error) => return Err(PromoteError::Store(error)),
         };
-        if let Some(reasons) = guard_reasons(previous, candidate.prices, threshold) {
+        if let Some(reasons) = guard_reasons(previous, candidate.selling, threshold) {
             return Ok(CandidateDecision::Blocked(reasons));
         }
         Ok(CandidateDecision::Pass(candidate))
@@ -114,7 +114,7 @@ impl PostgresPriceVersions {
         effective_at: UnixMillis,
     ) -> Result<SellingPriceVersion, PromoteError> {
         let mut candidate = self.exact_candidate(channel, model, candidate_at).await?;
-        if let Some(reasons) = guard_reasons(None, candidate.prices, ChangeThreshold::default()) {
+        if let Some(reasons) = guard_reasons(None, candidate.selling, ChangeThreshold::default()) {
             return Err(PromoteError::Rejected(reasons));
         }
         candidate.effective_at = effective_at;
