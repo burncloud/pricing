@@ -4451,6 +4451,19 @@ async fn migration_0011_rejects_missing_source(
         panic!("expected migration 11 to fail in the database, got {error:?}");
     };
     assert_eq!(db.code().as_deref(), Some("23502"));
+    assert_eq!(db.table(), Some(orphan.table));
+    assert_eq!(
+        db.try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+            .and_then(sqlx::postgres::PgDatabaseError::column),
+        Some("cost_currency")
+    );
+    assert_eq!(
+        db.message(),
+        format!(
+            "column \"cost_currency\" of relation \"{}\" contains null values",
+            orphan.table
+        )
+    );
     assert_eq!(
         scalar(
             pool,
