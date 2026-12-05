@@ -2029,6 +2029,23 @@ fn propose_selling_rejects_stored_zero_numerator_coefficient() -> TestResult {
     })
 }
 
+async fn put_sell(
+    store: &PostgresPriceVersions,
+    id: &str,
+    ch: &str,
+    model: &str,
+    at: u64,
+    p: TokenPrices,
+) -> Result<SellingPriceVersion, String> {
+    let row = SellingPriceVersion {
+        channel: ChannelId(ch.into()),
+        model: ModelId(model.into()),
+        ..selling(id, at, p)
+    };
+    pv_ok(store.insert_selling(row.clone()).await)?;
+    Ok(row)
+}
+
 type Seed = (
     PostgresPriceVersions,
     SellingPriceVersion,
@@ -2558,6 +2575,82 @@ fn selling_snapshot_rejects_missing_zero_and_non_usd_prices() -> TestResult {
             panic!("expected store error, got {bad:?}");
         };
         assert_eq!(code(&err), "empty");
+        Ok(())
+    })
+}
+
+#[test]
+fn selling_table_lists_the_latest_effective_price_per_model_in_byte_order() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let p1 = prices(Currency::Usd, 1_000_000_000, 200_000_000, 4_000_000_000);
+        let p2 = prices(Currency::Usd, 800_000_000, 160_000_000, 3_200_000_000);
+        let p3 = prices(Currency::Usd, 400_000_000, 80_000_000, 1_600_000_000);
+        let b1 = put_sell(&store, "s-b1", "qiniu", "gpt-b", 100, p1).await?;
+        let b2 = put_sell(&store, "s-b2", "qiniu", "gpt-b", 200, p2).await?;
+        let b3 = put_sell(&store, "s-b3", "qiniu", "gpt-b", 300, p3).await?;
+        let a1 = put_sell(&store, "s-a1", "qiniu", "gpt-a", 150, p1).await?;
+        let z1 = put_sell(&store, "s-z1", "qiniu", "Zeta", 250, p1).await?;
+        let oa = put_sell(&store, "s-oa", "other", "gpt-a", 120, p3).await?;
+        let oc = put_sell(&store, "s-oc", "other", "gpt-c", 100, p1).await?;
+        let q = ChannelId("qiniu".into());
+        let (u250, u300) = (UnixMillis(250), UnixMillis(300));
+        let t250 = pv_ok(store.selling_table_at(&q, u250).await)?;
+        assert_eq!(t250, [z1.clone(), a1.clone(), b2.clone()]);
+        let t200 = pv_ok(store.selling_table_at(&q, UnixMillis(200)).await)?;
+        assert_eq!(t200, [a1.clone(), b2]);
+        let t100 = pv_ok(store.selling_table_at(&q, UnixMillis(100)).await)?;
+        assert_eq!(t100, [b1]);
+        let t300 = pv_ok(store.selling_table_at(&q, u300).await)?;
+        assert_eq!(t300, [z1, a1, b3]);
+        let t99 = pv_ok(store.selling_table_at(&q, UnixMillis(99)).await)?;
+        assert_eq!(t99, Vec::new());
+        let other = ChannelId("other".into());
+        let to = pv_ok(store.selling_table_at(&other, u300).await)?;
+        assert_eq!(to, [oa, oc]);
+        let none = ChannelId("none".into());
+        let tn = pv_ok(store.selling_table_at(&none, u300).await)?;
+        assert_eq!(tn, Vec::new());
+        for row in &t250 {
+            let got = pv_ok(store.selling_at(&row.channel, &row.model, u250).await)?;
+            assert_eq!(&got, row);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn selling_table_never_lists_candidates_until_they_are_promoted() -> TestResult {
+    run_pg(async {
+        let (store, old, cand) = seed_price_drop().await?;
+        let (ch, m, t) = (&cand.channel, &cand.model, ChangeThreshold::default());
+        let (u200, u249, u250) = (UnixMillis(200), UnixMillis(249), UnixMillis(250));
+        let blocked = store.promote_candidate(ch, m, u200, t).await?;
+        assert!(matches!(blocked, PromoteOutcome::Blocked(_)));
+        let t200 = pv_ok(store.selling_table_at(ch, u200).await)?;
+        assert_eq!(t200, std::slice::from_ref(&old));
+        let confirmed = store.confirm_candidate(ch, m, u200, u250).await?;
+        let t249 = pv_ok(store.selling_table_at(ch, u249).await)?;
+        assert_eq!(t249, std::slice::from_ref(&old));
+        let t250 = pv_ok(store.selling_table_at(ch, u250).await)?;
+        assert_eq!(t250, std::slice::from_ref(&confirmed));
+        Ok(())
+    })
+}
+
+#[test]
+fn selling_table_rejects_bad_keys_and_times() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let empty = ChannelId(String::new());
+        let nul = ChannelId("q\0x".into());
+        let ok = ChannelId("qiniu".into());
+        let u100 = UnixMillis(100);
+        let over = UnixMillis(above_i64());
+        assert_err_code(store.selling_table_at(&empty, u100).await, "empty");
+        assert_err_code(store.selling_table_at(&empty, over).await, "empty");
+        assert_err_code(store.selling_table_at(&nul, u100).await, "none");
+        assert_err_code(store.selling_table_at(&ok, over).await, "none");
         Ok(())
     })
 }

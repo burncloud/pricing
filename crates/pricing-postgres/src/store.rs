@@ -91,6 +91,13 @@ const SELECT_SELLING: &str = concat!(
     "WHERE channel = $1 AND model = $2 AND effective_at <= $3 ",
     "ORDER BY effective_at DESC LIMIT 1",
 );
+const SELECT_SELLING_TABLE: &str = concat!(
+    "SELECT DISTINCT ON (model) id, channel, model, input_currency, input_minor, ",
+    "cached_input_currency, cached_input_minor, output_currency, output_minor, ",
+    "effective_at, official, discount FROM selling_price_versions ",
+    "WHERE channel = $1 AND effective_at <= $2 ",
+    "ORDER BY model, effective_at DESC",
+);
 const INSERT_CANDIDATE: &str = concat!(
     "INSERT INTO selling_candidate_versions (id, channel, model, input_currency, ",
     "input_minor, cached_input_currency, cached_input_minor, output_currency, ",
@@ -428,6 +435,32 @@ impl PostgresPriceVersions {
             .transpose()
             .map_err(PriceVersionError::Storage)?
             .ok_or_else(missing)
+    }
+
+    /// 列出 `at` 时刻（含）该渠道每个模型当时生效的售价，每个模型取 `effective_at <= at` 中最晚的一条，按模型名的字节序（Rust 字符串比较）升序排列，与同一 `at` 的 [`Self::selling_at`] 对每个模型的结果一致；只读生效表，候选不出现；该渠道没有任何生效价返回空列表。
+    ///
+    /// # Errors
+    ///
+    /// 先校验渠道键，再校验时刻。渠道为空返回 `StoreError::Empty`（即使时刻大于 `i64::MAX` 也一样）。渠道含 `NUL` 返回 `NoEffectiveVersion`。时刻大于 `i64::MAX` 也返回 `NoEffectiveVersion`，且不访问数据库。读到空文本返回 `StoreError::Corrupt`。数据库失败返回 `StoreError::Database`。
+    pub async fn selling_table_at(
+        &self,
+        channel: &ChannelId,
+        at: UnixMillis,
+    ) -> Result<Vec<SellingPriceVersion>, PriceVersionError<StoreError>> {
+        query_keys(&[&channel.0])?;
+        let rows = sqlx::query(SELECT_SELLING_TABLE)
+            .bind(channel.0.as_str())
+            .bind(query_clock(at)?)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage)?;
+        let mut table = rows
+            .iter()
+            .map(read_selling)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(PriceVersionError::Storage)?;
+        table.sort_by(|a, b| a.model.0.cmp(&b.model.0));
+        Ok(table)
     }
 
     /// 插入一条候选售价版本。候选表与正式售价表隔离，结算路径的 [`Self::selling_at`] 不读取候选表。
