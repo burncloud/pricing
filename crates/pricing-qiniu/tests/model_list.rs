@@ -95,6 +95,10 @@ fn fixture_with_zero() -> String {
    "context_length":1000000,"max_tokens":0,"service_status":"available"}"#;
     FIXTURE.replacen("\n]}", &format!(",\n  {extra}\n]}}"), 1)
 }
+fn fixture_with_two_zeros() -> String {
+    let extra = item_with_max("qwen-plus", "available", 0);
+    fixture_with_zero().replacen("\n]}", &format!(",\n  {extra}\n]}}"), 1)
+}
 fn single_item_with_replace(from: &str, to: &str) -> String {
     list_json(&[item("m", "available").replace(from, to)])
 }
@@ -463,14 +467,21 @@ fn parse_retains_max_output_tokens_including_zero() -> TestResult {
 
 #[test]
 fn classify_output_limits_splits_known_missing_and_unmapped() -> TestResult {
-    let list = parse_qiniu_model_list(&fixture_with_zero())?;
+    let list = parse_qiniu_model_list(&fixture_with_two_zeros())?;
     let ch = ChannelId(QINIU_CHANNEL_ID.to_owned());
     let mm = official("minimax", "MiniMax-M1");
     let qm = official("qwen", "qwen-max-2025-01-25");
+    let qp = official("qwen", "qwen-plus");
     let qt = official("qwen", "qwen-turbo");
     let qv = official("qwen", "qwen3-vl-30b");
-    let ds = official("deepseek", "deepseek-v3");
-    let officials = OfficialModels::new([mm.clone(), qm.clone(), qt.clone(), qv.clone(), ds]);
+    let officials = OfficialModels::new([
+        mm.clone(),
+        qm.clone(),
+        qp.clone(),
+        qt.clone(),
+        qv.clone(),
+        official("deepseek", "deepseek-v3"),
+    ]);
     let rule = MappingRule::new(ch.clone(), cm("qwen3-vl-30b-a3b-thinking")?, qv.clone());
     let rules = MappingRules::new([rule])?;
     let table = MappingTable::new(officials, rules);
@@ -490,8 +501,9 @@ fn classify_output_limits_splits_known_missing_and_unmapped() -> TestResult {
         nz(32_000)?,
     );
     assert_eq!(batch.with_limit, vec![e1, e2, e3]);
-    let m1 = MissingMaxOutput::new(ch.clone(), cm("qwen-turbo")?, qt);
-    assert_eq!(batch.missing_max_output, vec![m1]);
+    let m1 = MissingMaxOutput::new(ch.clone(), cm("qwen-plus")?, qp);
+    let m2 = MissingMaxOutput::new(ch.clone(), cm("qwen-turbo")?, qt);
+    assert_eq!(batch.missing_max_output, vec![m1, m2]);
     assert_eq!(
         batch.unmapped,
         vec![
@@ -510,6 +522,7 @@ fn classify_output_limits_splits_known_missing_and_unmapped() -> TestResult {
             unmapped_no_match(&ch, "MiniMax-M1")?,
             unmapped_no_match(&ch, "meituan/longcat-flash-lite")?,
             unmapped_no_match(&ch, "qwen-max-2025-01-25")?,
+            unmapped_no_match(&ch, "qwen-plus")?,
             unmapped_no_match(&ch, "qwen-turbo")?,
             unmapped_no_match(&ch, "qwen3-next-80b-a3b-thinking")?,
             unmapped_no_match(&ch, "qwen3-vl-30b-a3b-thinking")?,
