@@ -150,15 +150,38 @@ struct RawModel {
     max_tokens: Option<Value>,
     service_status: String,
 }
-fn map_json_err(err: &serde_json::Error) -> ParseError {
-    let msg = err.to_string();
-    let rest = msg.strip_prefix("unknown field `");
-    if let Some((name, _)) = rest.and_then(|r| r.split_once('`')) {
-        let name = name.to_owned();
-        ParseError::UnknownField { name }
-    } else {
-        ParseError::InvalidJson(msg)
+const MODEL_FIELDS: [&str; 7] = [
+    "id",
+    "object",
+    "created",
+    "owned_by",
+    "context_length",
+    "max_tokens",
+    "service_status",
+];
+fn check_list_shape(value: &Value) -> Result<(), ParseError> {
+    let Value::Object(root) = value else {
+        return Err(ParseError::InvalidJson("顶层必须是 JSON 对象".into()));
+    };
+    for key in root.keys() {
+        if key != "object" && key != "data" {
+            return Err(ParseError::UnknownField { name: key.clone() });
+        }
     }
+    if let Some(Value::Array(items)) = root.get("data") {
+        for (index, item) in items.iter().enumerate() {
+            let Value::Object(obj) = item else {
+                let msg = format!("第 {index} 条模型必须是 JSON 对象");
+                return Err(ParseError::InvalidJson(msg));
+            };
+            for key in obj.keys() {
+                if !MODEL_FIELDS.contains(&key.as_str()) {
+                    return Err(ParseError::UnknownField { name: key.clone() });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 /// 解析七牛云 `GET /v1/models` 响应正文为有序、去重的 [`QiniuModelList`]。
 ///
@@ -166,7 +189,11 @@ fn map_json_err(err: &serde_json::Error) -> ParseError {
 ///
 /// JSON 非法、出现未知字段、字段取值或类型不合法或存在重复 `id` 时返回对应 [`ParseError`]。
 pub fn parse_qiniu_model_list(body: &str) -> Result<QiniuModelList, ParseError> {
-    let raw: RawList = serde_json::from_str(body).map_err(|e| map_json_err(&e))?;
+    let parsed: Result<Value, _> = serde_json::from_str(body);
+    let value = parsed.map_err(|err| ParseError::InvalidJson(err.to_string()))?;
+    check_list_shape(&value)?;
+    let decoded: Result<RawList, _> = serde_json::from_value(value);
+    let raw = decoded.map_err(|err| ParseError::InvalidJson(err.to_string()))?;
     if raw.object != "list" {
         return Err(ParseError::UnexpectedObject { found: raw.object });
     }

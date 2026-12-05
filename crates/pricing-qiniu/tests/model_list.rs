@@ -27,8 +27,20 @@ use pricing_qiniu::{
 type TestResult = Result<(), Box<dyn Error>>;
 type SinkState = (Option<QiniuModelList>, Vec<(QiniuChannelKey, UnixMillis)>);
 
-const FIXTURE: &str = r#"{"object":"list","data":[{"id":"meituan/longcat-flash-lite","object":"model","created":1770370439,"owned_by":"system","context_length":256000,"max_tokens":320000,"service_status":"available"},{"id":"qwen3-vl-30b-a3b-thinking","object":"model","created":1770629483,"owned_by":"system","context_length":128000,"max_tokens":32000,"service_status":"available"},{"id":"deepseek-v3","object":"model","created":1755051424,"owned_by":"system","context_length":128000,"max_tokens":16000,"service_status":"unavailable"},{"id":"qwen3-next-80b-a3b-thinking","object":"model","created":1757662142,"owned_by":"system","context_length":131072,"max_tokens":32768,"service_status":"available"},{"id":"MiniMax-M1","object":"model","created":1754380642,"owned_by":"system","context_length":1000000,"max_tokens":80000,"service_status":"available"},{"id":"qwen-max-2025-01-25","object":"model","created":1754380642,"owned_by":"system","context_length":128000,"max_tokens":4096,"service_status":"available"}]}"#;
-const FIXTURE_WITH_ZERO: &str = r#"{"object":"list","data":[{"id":"meituan/longcat-flash-lite","object":"model","created":1770370439,"owned_by":"system","context_length":256000,"max_tokens":320000,"service_status":"available"},{"id":"qwen3-vl-30b-a3b-thinking","object":"model","created":1770629483,"owned_by":"system","context_length":128000,"max_tokens":32000,"service_status":"available"},{"id":"qwen-turbo","object":"model","created":1754380642,"owned_by":"system","context_length":1000000,"max_tokens":0,"service_status":"available"},{"id":"deepseek-v3","object":"model","created":1755051424,"owned_by":"system","context_length":128000,"max_tokens":16000,"service_status":"unavailable"},{"id":"qwen3-next-80b-a3b-thinking","object":"model","created":1757662142,"owned_by":"system","context_length":131072,"max_tokens":32768,"service_status":"available"},{"id":"MiniMax-M1","object":"model","created":1754380642,"owned_by":"system","context_length":1000000,"max_tokens":80000,"service_status":"available"},{"id":"qwen-max-2025-01-25","object":"model","created":1754380642,"owned_by":"system","context_length":128000,"max_tokens":4096,"service_status":"available"}]}"#;
+const FIXTURE: &str = r#"{"object":"list","data":[
+  {"id":"meituan/longcat-flash-lite","object":"model","created":1770370439,"owned_by":"system",
+   "context_length":256000,"max_tokens":320000,"service_status":"available"},
+  {"id":"qwen3-vl-30b-a3b-thinking","object":"model","created":1770629483,"owned_by":"system",
+   "context_length":128000,"max_tokens":32000,"service_status":"available"},
+  {"id":"deepseek-v3","object":"model","created":1755051424,"owned_by":"system",
+   "context_length":128000,"max_tokens":16000,"service_status":"unavailable"},
+  {"id":"qwen3-next-80b-a3b-thinking","object":"model","created":1757662142,"owned_by":"system",
+   "context_length":131072,"max_tokens":32768,"service_status":"available"},
+  {"id":"MiniMax-M1","object":"model","created":1754380642,"owned_by":"system",
+   "context_length":1000000,"max_tokens":80000,"service_status":"available"},
+  {"id":"qwen-max-2025-01-25","object":"model","created":1754380642,"owned_by":"system",
+   "context_length":128000,"max_tokens":4096,"service_status":"available"}
+]}"#;
 const OFFERED: [&str; 5] = [
     "MiniMax-M1",
     "meituan/longcat-flash-lite",
@@ -77,6 +89,17 @@ fn item(id: &str, status: &str) -> String {
 }
 fn list_json(items: &[String]) -> String {
     format!(r#"{{"object":"list","data":[{}]}}"#, items.join(","))
+}
+fn fixture_with_zero() -> String {
+    let extra = r#"{"id":"qwen-turbo","object":"model","created":1754380642,"owned_by":"system",
+   "context_length":1000000,"max_tokens":0,"service_status":"available"}"#;
+    FIXTURE.replacen("\n]}", &format!(",\n  {extra}\n]}}"), 1)
+}
+fn single_item_with_replace(from: &str, to: &str) -> String {
+    list_json(&[item("m", "available").replace(from, to)])
+}
+fn assert_parse_err(body: &str, expected: ParseError) {
+    assert_eq!(parse_qiniu_model_list(body), Err(expected), "{body}");
 }
 fn make(rows: &[(&str, &str)]) -> Result<QiniuModelList, Box<dyn Error>> {
     let items: Vec<String> = rows.iter().map(|(id, st)| item(id, st)).collect();
@@ -157,58 +180,62 @@ fn parse_rejects_unknown_fields_and_invalid_inputs() {
         DuplicateId, InvalidId, InvalidJson, InvalidNumber, MissingData, UnexpectedElementObject,
         UnexpectedObject, UnexpectedOwnedBy, UnknownField, UnknownServiceStatus,
     };
-    let ok = item("m", "available");
-    let s = |v: &str| v.to_owned();
-    let one = |v: String| list_json(&[v]);
-    let rep = |a: &str, b: &str| one(ok.replace(a, b));
-    let chk = |b: &str, e: ParseError| assert_eq!(parse_qiniu_model_list(b), Err(e), "{b}");
-    assert!(matches!(
-        parse_qiniu_model_list("{bad"),
-        Err(InvalidJson(_))
-    ));
-    let non_arr = r#"{"object":"list","data":{}}"#;
-    assert!(matches!(
-        parse_qiniu_model_list(non_arr),
-        Err(InvalidJson(_))
-    ));
-    let extra = UnknownField { name: s("extra") };
-    chk(r#"{"object":"list","data":[],"extra":1}"#, extra.clone());
-    let b = rep(r#""available"}"#, r#""available","extra":1}"#);
-    chk(&b, extra);
-    let found = s("collection");
-    let b = r#"{"object":"collection","data":[]}"#;
-    chk(b, UnexpectedObject { found });
-    chk(r#"{"object":"list"}"#, MissingData);
-    let found = s("models");
-    let b = rep(r#""model""#, r#""models""#);
-    chk(&b, UnexpectedElementObject { index: 0, found });
-    let found = s("qiniu");
-    let b = rep(r#""system""#, r#""qiniu""#);
-    chk(&b, UnexpectedOwnedBy { index: 0, found });
-    chk(
-        &one(item("m", "paused")),
+    for bad_json in [
+        "{bad",
+        r#"{"object":"list","data":{}}"#,
+        r#"["list",[]]"#,
+        r#"{"object":"list","data":[["m","model",1,"system",128000,4096,"available"]]}"#,
+    ] {
+        let res = parse_qiniu_model_list(bad_json);
+        assert!(matches!(res, Err(InvalidJson(_))), "{bad_json}");
+    }
+    let extra_item = single_item_with_replace(r#""available"}"#, r#""available","extra":1}"#);
+    let backtick_item = single_item_with_replace(r#""available"}"#, r#""available","`bad`f":1}"#);
+    for (body, name) in [
+        (r#"{"object":"list","data":[],"extra":1}"#, "extra"),
+        (extra_item.as_str(), "extra"),
+        (r#"{"object":"list","data":[],"ex`tra`field":1}"#, "ex`tra`field"),
+        (backtick_item.as_str(), "`bad`f"),
+    ] {
+        assert_parse_err(body, UnknownField { name: name.into() });
+    }
+    let bad_root = r#"{"object":"collection","data":[]}"#;
+    let found = "collection".to_owned();
+    assert_parse_err(bad_root, UnexpectedObject { found });
+    assert_parse_err(r#"{"object":"list"}"#, MissingData);
+    let found = "models".to_owned();
+    let bad_elem_obj = single_item_with_replace(r#""model""#, r#""models""#);
+    assert_parse_err(&bad_elem_obj, UnexpectedElementObject { index: 0, found });
+    let found = "qiniu".to_owned();
+    let bad_owner = single_item_with_replace(r#""system""#, r#""qiniu""#);
+    assert_parse_err(&bad_owner, UnexpectedOwnedBy { index: 0, found });
+    assert_parse_err(
+        &list_json(&[item("m", "paused")]),
         UnknownServiceStatus {
             index: 0,
-            id: s("m"),
-            found: s("paused"),
+            id: "m".to_owned(),
+            found: "paused".to_owned(),
         },
     );
-    let id = String::new();
-    chk(&one(item("", "available")), InvalidId { index: 0, id });
-    let id = s("a\u{0}b");
-    let b = one(item(r"a\u0000b", "available"));
-    chk(&b, InvalidId { index: 0, id });
-    let num = |field: &'static str| InvalidNumber { index: 0, field };
-    chk(&rep(":1,", r#":"1","#), num("created"));
-    chk(&rep(":1,", ":-1,"), num("created"));
-    let b = rep(r#""context_length":128000,"#, "");
-    chk(&b, num("context_length"));
-    let b = rep(r#""max_tokens":4096,"#, "");
-    chk(&b, num("max_tokens"));
-    chk(&rep("4096", r#""4096""#), num("max_tokens"));
-    chk(&rep("4096", "-1"), num("max_tokens"));
-    chk(&rep("4096", "1.5"), num("max_tokens"));
-    chk(&list_json(&[ok.clone(), ok]), DuplicateId { id: s("m") });
+    for (raw_id, expected_id) in [("", ""), (r"a\u0000b", "a\u{0}b")] {
+        let body = list_json(&[item(raw_id, "available")]);
+        let id = expected_id.to_owned();
+        assert_parse_err(&body, InvalidId { index: 0, id });
+    }
+    for (from, to, field) in [
+        (":1,", r#":"1","#, "created"),
+        (":1,", ":-1,", "created"),
+        (r#""context_length":128000,"#, "", "context_length"),
+        (r#""max_tokens":4096,"#, "", "max_tokens"),
+        ("4096", r#""4096""#, "max_tokens"),
+        ("4096", "-1", "max_tokens"),
+        ("4096", "1.5", "max_tokens"),
+    ] {
+        let body = single_item_with_replace(from, to);
+        assert_parse_err(&body, InvalidNumber { index: 0, field });
+    }
+    let dup = list_json(&[item("m", "available"), item("m", "available")]);
+    assert_parse_err(&dup, DuplicateId { id: "m".into() });
 }
 
 #[test]
@@ -314,6 +341,27 @@ fn source_integrates_with_run_once() -> TestResult {
             FailureReason::Source(SourceError::Parse(_))
         ));
         assert_eq!(lock(&sink.0).1.len(), 1);
+        let added = fixture_with_zero();
+        let updates = [
+            (5_000, added.clone()),
+            (6_000, added.replace("unavailable", "available")),
+            (7_000, list_json(&[item("MiniMax-M1", "available")])),
+            (8_000, list_json(&[])),
+        ];
+        let mut writes = vec![(QINIU_CHANNEL_KEY, UnixMillis(1_000))];
+        let expected_written = RunOutcome::Written {
+            written,
+            unchanged: 0,
+        };
+        for (ts, body) in updates {
+            lock(&queue).push_back(Ok(body.clone()));
+            *lock(&clk.0) = ts;
+            assert_eq!(run_once(&src, &sink, &fs, &clk).await, expected_written);
+            writes.push((QINIU_CHANNEL_KEY, UnixMillis(ts)));
+            assert_eq!(lock(&sink.0).0, Some(parse_qiniu_model_list(&body)?));
+            assert_eq!(lock(&sink.0).1, writes);
+            assert_eq!(fs.take(), Vec::new());
+        }
         Ok(())
     })
 }
@@ -382,7 +430,7 @@ fn parse_retains_max_output_tokens_including_zero() -> TestResult {
         ]
     );
 
-    let list_with_zero = parse_qiniu_model_list(FIXTURE_WITH_ZERO)?;
+    let list_with_zero = parse_qiniu_model_list(&fixture_with_zero())?;
     let actual_with_zero: Vec<(&str, MaxOutputTokens)> = list_with_zero
         .entries()
         .iter()
@@ -405,7 +453,7 @@ fn parse_retains_max_output_tokens_including_zero() -> TestResult {
 
 #[test]
 fn classify_output_limits_splits_known_missing_and_unmapped() -> TestResult {
-    let list = parse_qiniu_model_list(FIXTURE_WITH_ZERO)?;
+    let list = parse_qiniu_model_list(&fixture_with_zero())?;
     let ch = ChannelId(QINIU_CHANNEL_ID.to_owned());
     let mm = official("minimax", "MiniMax-M1");
     let qm = official("qwen", "qwen-max-2025-01-25");
