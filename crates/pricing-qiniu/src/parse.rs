@@ -164,44 +164,44 @@ const MODEL_FIELDS: [&str; 7] = [
 struct UniqueValue(Value);
 impl<'de> Deserialize<'de> for UniqueValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(UniqueVisitor).map(Self)
+        deserializer.deserialize_any(UniqueVisitor)
     }
 }
 struct UniqueVisitor;
 impl<'de> Visitor<'de> for UniqueVisitor {
-    type Value = Value;
+    type Value = UniqueValue;
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("无重复字段的 JSON 值")
     }
-    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
-        Ok(Value::Bool(v))
+    fn visit_bool<E>(self, v: bool) -> Result<UniqueValue, E> {
+        Ok(UniqueValue(Value::Bool(v)))
     }
-    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-        Ok(Value::Number(v.into()))
+    fn visit_i64<E>(self, v: i64) -> Result<UniqueValue, E> {
+        Ok(UniqueValue(Value::Number(v.into())))
     }
-    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-        Ok(Value::Number(v.into()))
+    fn visit_u64<E>(self, v: u64) -> Result<UniqueValue, E> {
+        Ok(UniqueValue(Value::Number(v.into())))
     }
-    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<UniqueValue, E> {
         let Some(num) = Number::from_f64(v) else {
             return Err(de::Error::custom("非法的浮点数"));
         };
-        Ok(Value::Number(num))
+        Ok(UniqueValue(Value::Number(num)))
     }
-    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
-        Ok(Value::String(v.to_owned()))
+    fn visit_str<E>(self, v: &str) -> Result<UniqueValue, E> {
+        Ok(UniqueValue(Value::String(v.to_owned())))
     }
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
+    fn visit_unit<E>(self) -> Result<UniqueValue, E> {
+        Ok(UniqueValue(Value::Null))
     }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<UniqueValue, A::Error> {
         let mut items = Vec::new();
         while let Some(UniqueValue(item)) = seq.next_element()? {
             items.push(item);
         }
-        Ok(Value::Array(items))
+        Ok(UniqueValue(Value::Array(items)))
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<UniqueValue, A::Error> {
         let mut obj = Map::new();
         while let Some(key) = map.next_key::<String>()? {
             if obj.contains_key(&key) {
@@ -210,7 +210,7 @@ impl<'de> Visitor<'de> for UniqueVisitor {
             let UniqueValue(val) = map.next_value()?;
             obj.insert(key, val);
         }
-        Ok(Value::Object(obj))
+        Ok(UniqueValue(Value::Object(obj)))
     }
 }
 fn check_list_shape(value: &Value) -> Result<(), ParseError> {
@@ -310,4 +310,67 @@ pub fn parse_qiniu_model_list(body: &str) -> Result<QiniuModelList, ParseError> 
         })
         .collect();
     Ok(QiniuModelList { entries })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt;
+
+    use serde::de::Visitor;
+    use serde_json::Value;
+
+    use super::{UniqueValue, UniqueVisitor};
+
+    #[test]
+    fn unique_value_matches_serde_json_value() -> Result<(), serde_json::Error> {
+        for raw in [
+            "true",
+            "false",
+            "null",
+            "-42",
+            "-9223372036854775808",
+            "0",
+            "42",
+            "18446744073709551615",
+            "1.5",
+            "-0.25",
+            r#""hello""#,
+            r#""a\nb""#,
+            "[]",
+            "{}",
+            r#"[true,false,null,-7,42,1.5,"x"]"#,
+            r#"{"a":true,"b":null,"c":[-1,0,2.5,{"d":"ok"}]}"#,
+        ] {
+            let got = serde_json::from_str::<UniqueValue>(raw)?.0;
+            let expected: Value = serde_json::from_str(raw)?;
+            assert_eq!(got, expected, "{raw}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unique_visitor_expecting_describes_value() {
+        struct Expected;
+        impl fmt::Display for Expected {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                <UniqueVisitor as Visitor<'static>>::expecting(&UniqueVisitor, f)
+            }
+        }
+        assert_eq!(Expected.to_string(), "无重复字段的 JSON 值");
+    }
+
+    #[test]
+    fn unique_value_rejects_duplicate_keys_top_level_and_nested() {
+        for raw in [
+            r#"{"a":1,"a":2}"#,
+            r#"{"outer":{"k":true,"k":false}}"#,
+            r#"[{"k":1,"k":2}]"#,
+        ] {
+            let msg = match serde_json::from_str::<UniqueValue>(raw) {
+                Ok(_) => String::new(),
+                Err(err) => err.to_string(),
+            };
+            assert!(msg.contains("重复字段"), "{raw}: {msg}");
+        }
+    }
 }
