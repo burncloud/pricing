@@ -15,7 +15,7 @@ use pricing_fetch::{
 };
 use pricing_mapping::{
     ChannelModelName as Name, MapRule, MappedEntry, MappingOutcome, MappingRule, MappingRules,
-    MappingTable, OfficialModel, OfficialModels, UnmappedReason,
+    MappingTable, OfficialModel, OfficialModels, UnmappedEntry, UnmappedReason,
 };
 use pricing_qiniu::{
     classify_output_limits, diff_model_lists, map_offered_models, parse_qiniu_model_list,
@@ -401,12 +401,9 @@ fn map_offered_models_maps_only_available_models() -> TestResult {
             MappedEntry::new(cm("qwen3-vl-30b-a3b-thinking")?, qv, MapRule::Explicit),
         ]
     );
-    let miss = |name: &str| -> Result<MappingOutcome, Box<dyn Error>> {
-        Ok(MappingOutcome::Unmapped {
-            channel: ch.clone(),
-            channel_model: cm(name)?,
-            reason: UnmappedReason::NoExactMatch,
-        })
+    let miss = |name: &str| -> Result<UnmappedEntry, Box<dyn Error>> {
+        let reason = UnmappedReason::NoExactMatch;
+        Ok(UnmappedEntry::new(ch.clone(), cm(name)?, reason))
     };
     assert_eq!(
         batch.unmapped,

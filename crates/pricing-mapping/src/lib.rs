@@ -15,5 +15,8 @@ mod table;
 mod tests;
 
 pub use names::{ChannelModelName, ChannelModelNameError, OfficialModel};
-pub use outcome::{MapRule, MappedEntry, MappingBatch, MappingOutcome, UnmappedReason};
+pub use outcome::{
+    AmbiguousCandidates, MapRule, MappedEntry, MappingBatch, MappingOutcome, UnmappedEntry,
+    UnmappedReason,
+};
 pub use table::{MappingRule, MappingRules, MappingTable, OfficialModels, RulesError};

@@ -132,5 +132,9 @@ pub fn classify_output_limits(table: &MappingTable, current: &QiniuModelList) ->
             }
         }
     }
-    OutputLimitBatch::new(with_limit, missing_max_output, batch.unmapped)
+    let mut unmapped = Vec::new();
+    for entry in batch.unmapped {
+        unmapped.push(MappingOutcome::from(entry));
+    }
+    OutputLimitBatch::new(with_limit, missing_max_output, unmapped)
 }
