@@ -4,6 +4,7 @@ use std::num::NonZeroU64;
 
 use kernel::model::{ChannelId, ModelId, UnixMillis};
 
+use crate::store::texts;
 use crate::{PostgresPriceVersions, SnapshotError, StoreError};
 
 /// 模型因映射成功且具有可用生效售价而上架时，写入上下架记录的原因码。
@@ -95,7 +96,7 @@ pub struct ListingRecord {
 
 /// 目录写端口。
 ///
-/// 实现应按 `entry.action` 把 `(entry.model, entry.channel)` 写成上架或下架，重复写同一条要成功（幂等）；本 crate 不提供真实实现，接 `supply-postgres` 的适配器在后续任务中提供。
+/// 实现应按 `entry.action` 把 `(entry.model, entry.channel)` 写成上架或下架，重复写同一条要成功（幂等）；本 crate 不提供真实实现，接 `supply-postgres` 的适配器在后续任务中提供。下架只能对当前属于 `entry.channel` 的目录行生效；目录里这个模型已属于别的渠道时，下架必须不改动该行（本 crate 不处理一个模型对应多个渠道，见 T-0012-9）。
 pub trait CatalogSink {
     /// 写目录失败时返回的错误类型。
     type Error;
@@ -204,11 +205,11 @@ impl PostgresPriceVersions {
 
     /// 执行上下架计划：先校验全部变更与时刻，再按顺序逐条先经 [`CatalogSink`] 写目录、后写 `listing_records`。
     ///
-    /// 校验全部通过之前不调用 `sink`、不写表。遇到第一个失败就停下返回，之前成功的保留；因为 [`Self::plan_listing`] 的状态来自记录，重新规划会从没记录的那条继续；目录写成功但记录写失败时，下一次规划会重做这一条（要求 `sink` 幂等）以补上记录。时间 `at` 由调用方给，本模块不读时钟。
+    /// 校验全部通过之前不调用 `sink`、不写表。遇到第一个失败就停下返回，之前成功的保留；因为 [`Self::plan_listing`] 的状态来自记录，重新规划会从没记录的那条继续；目录写成功但记录写失败时，目录已变而记录缺失：下一次规划只要输入里仍有这个模型（候选相同）就会重做这一条（要求 `sink` 幂等）并补上记录；若该模型此时已不在在售清单里，计划不会涉及它，目录里的上架会一直留着，需要对账（已记为后续任务）。时间 `at` 由调用方给，本模块不读时钟。
     ///
     /// # Errors
     ///
-    /// `at` 超出 `BIGINT` 范围返回 [`ApplyError::Store`]（[`StoreError::ClockOutOfRange`]）；任一变更的 `max_output_tokens` 超出 `BIGINT` 范围返回 [`ApplyError::Store`]（[`StoreError::MinorOutOfRange`]）；目录写入失败返回 [`ApplyError::Sink`]；写入上下架记录失败返回 [`ApplyError::Store`]。
+    /// `at` 超出 `BIGINT` 范围返回 [`ApplyError::Store`]（[`StoreError::ClockOutOfRange`]）；任一变更的 `max_output_tokens` 超出 `BIGINT` 范围返回 [`ApplyError::Store`]（[`StoreError::MinorOutOfRange`]）；渠道名或模型名为空返回 [`ApplyError::Store`]（[`StoreError::Empty`]），含 `NUL` 返回 [`ApplyError::Store`]（[`StoreError::Nul`]），都在调用 `sink` 之前；目录写入失败返回 [`ApplyError::Sink`]；写入上下架记录失败返回 [`ApplyError::Store`]。
     pub async fn apply_listing<S: CatalogSink>(
         &self,
         sink: &S,
@@ -223,6 +224,10 @@ impl PostgresPriceVersions {
             if i64::try_from(change.max_output_tokens.get()).is_err() {
                 return Err(ApplyError::Store(StoreError::MinorOutOfRange));
             }
+        }
+        texts(&[&channel.0]).map_err(ApplyError::Store)?;
+        for change in &plan.changes {
+            texts(&[&change.model.0]).map_err(ApplyError::Store)?;
         }
         for change in &plan.changes {
             let entry = CatalogEntry {

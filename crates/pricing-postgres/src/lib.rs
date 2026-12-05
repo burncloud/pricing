@@ -17,7 +17,8 @@ pub use calc::{selling_prices, CalcError};
 pub use error::{PromoteError, ProposeError, StoreError};
 pub use listing::{
     ApplyError, CatalogEntry, CatalogSink, ListingAction, ListingCandidate, ListingChange,
-    ListingPlan, ListingRecord, PlanError, SkipReason, SkippedModel, REASON_DELISTED, REASON_LISTED,
+    ListingPlan, ListingRecord, PlanError, SkipReason, SkippedModel, REASON_DELISTED,
+    REASON_LISTED,
 };
 pub use promote::PromoteOutcome;
 pub use queue::{

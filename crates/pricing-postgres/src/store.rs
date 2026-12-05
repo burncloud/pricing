@@ -814,7 +814,7 @@ fn map_insert(
     storage(error)
 }
 
-fn texts(values: &[&str]) -> Result<(), StoreError> {
+pub(crate) fn texts(values: &[&str]) -> Result<(), StoreError> {
     for value in values {
         if value.is_empty() {
             return Err(StoreError::Empty);
