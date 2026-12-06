@@ -8,7 +8,7 @@ publish.workspace = true
 description = "与平台无关的价格定时抓取框架：单次运行、无变动不写、失败转交与固定间隔调度。"
 
 [dependencies]
-kernel = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
+kernel = { git = "https://github.com/burncloud/next", rev = "73c970f6e141bc733ac47d4ec3bbfd6246f6cf68", version = "=0.10.0" }
 thiserror = "=2.0.21"
 tokio = { version = "=1.54.1", default-features = false, features = ["sync"] }
 
