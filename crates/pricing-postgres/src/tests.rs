@@ -2939,6 +2939,15 @@ fn snapshot_without_a_cache_price_bills_cached_tokens_at_the_input_price() -> Te
 }
 
 #[test]
+fn snapshot_without_a_cache_price_rounds_up_once_for_the_whole_amount() -> TestResult {
+    let s = snap(prices(Currency::Usd, 500_000, 0, 1))?;
+    assert_eq!(units(&s, &usage("gpt-4o-mini", 1, 1, 0)), Ok(1));
+    assert_eq!(units(&s, &usage("gpt-4o-mini", 0, 1, 0)), Ok(1));
+    assert_eq!(units(&s, &usage("gpt-4o-mini", 1, 2, 0)), Ok(2));
+    Ok(())
+}
+
+#[test]
 fn snapshot_rounds_up_once_for_the_whole_amount() -> TestResult {
     let s = snap(prices(Currency::Usd, 500_000, 500_000, 1))?;
     assert_eq!(units(&s, &usage("gpt-4o-mini", 1, 1, 0)), Ok(1));
