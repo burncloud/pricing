@@ -152,14 +152,24 @@ impl PostgresPriceVersions {
     ///
     /// 告警只在待确认记录成功写入数据库之后才调用 `sink.alert`；入队失败时返回错误且不写告警。
     ///
-    /// 幂等与去重：
-    /// - 带候选时刻的入队在一个数据库事务内先取 `(channel, model, candidate_at)` 的事务级咨询锁（`pg_advisory_xact_lock`），再按该键去重；数据库部分唯一索引 `pending_confirmations_candidate_key`（`WHERE candidate_at IS NOT NULL`）仍是最后一道防线：不取锁的写入者抢先写入同一候选键导致唯一索引冲突时，用一条语句在同一快照里读回：条件是 `id = $1 OR (channel, model, candidate_at 匹配)`，排序是 `ORDER BY (id = $1) DESC, created_at, id LIMIT 1`，所以 ID 命中的行优先，ID 命中的是另一个候选的行时也优先。读到的行 ID 与 `check.id` 相同返回 `StoreError::DuplicateId`，只有候选键命中且 ID 不同才返回该已有记录 [`ReviewOutcome::Queued`]，读不到才保留原冲突错误。锁内先查到已有记录且 `id != check.id` 时，直接返回该已有记录 [`ReviewOutcome::Queued`]，不写新记录、不重复调用 `sink.alert`；若 `check.id` 已被占用，仍优先返回 `StoreError::DuplicateId`；
-    /// - 同一候选的入队与自动生效在同一把锁下串行：入队拿到锁后若发现该候选已被并发调用转为生效价（当前生效行与该候选逐字段相等），返回 [`ReviewOutcome::Promoted`]，不入队、不告警，因此「通过阈值」与「被拦截阈值」两个调用并发检查同一候选，不会留下「待确认记录加已写入的生效价」却缺审计行的结果；
-    /// - 候选键咨询锁分两把，所有加锁路径（带候选时刻的入队、自动生效）都先取旧锁、再取新锁，顺序固定所以不会死锁。旧锁的键与 pricing#55（ef0ef9a）完全相同（`current_schema()` 加带长度前缀的渠道、模型、候选时刻）。新构建与 #55 构建只有在混跑的各实例 `current_schema()` 相同且非 NULL 时才互斥；各实例 `search_path` 首个 schema 不一致的混跑不受旧锁保护，部署前必须先排空 #55 构建。`current_schema()` 为 NULL 时 #55 实际不取锁（`pg_advisory_xact_lock(NULL)` 是空操作），所以也谈不上与它互斥。新锁的键只由固定命名空间 `pricing.candidate` 和同样的带长度前缀的渠道、模型、候选时刻组成，不依赖 `search_path`、`current_schema()` 或任何表的解析结果，所以本版本及之后各实例之间，不同连接池、不同搜索路径也取到同一把锁；不同 schema 里恰好同键只会多串行一次，不影响正确性。加锁语句的函数名全部带 `pg_catalog.` 限定。两条路径的事务都先 `SET TRANSACTION ISOLATION LEVEL READ COMMITTED`，所以即使连接默认是更高的隔离级别，取到锁之后的每条语句也能看到上一个持锁者已提交的写入。旧锁只为兼容 #55 构建而保留，确认不会再有 #55 时代的构建运行之后，可以在后续版本里去掉旧锁（暂缓项，未登记任务号）；#55 之前的版本没有任何候选键锁，不要与本版本同时连同一个库运行；
+    /// 幂等与去重（带候选时刻的入队，在一个数据库事务内先取候选键咨询锁，再按下面的顺序检查）：
+    /// 1. 先查待确认记录，一条语句，条件是 `id = $1 OR (channel, model, candidate_at 匹配)`，排序是 `ORDER BY (id = $1) DESC, created_at, id LIMIT 1`：ID 命中的行优先，命中的是另一个候选的行时也优先。ID 命中返回 `StoreError::DuplicateId`；只有候选键命中（ID 不同）返回该已有记录 [`ReviewOutcome::Queued`]，不写新记录、不重复调用 `sink.alert`；
+    /// 2. ID 和候选键都未命中，才查生效价：当前生效行与该候选逐字段相等时返回该生效行 [`ReviewOutcome::Promoted`]，不入队、不告警；
+    /// 3. 前两步都未命中，才插入待确认记录并告警。
+    ///
+    /// 所以该候选已有待确认记录时，即使它此时已被转为生效价，被拦截判定之后进入入队分支的调用仍返回 [`ReviewOutcome::Queued`]（原待确认记录），不会返回 [`ReviewOutcome::Promoted`]。数据库部分唯一索引 `pending_confirmations_candidate_key`（`WHERE candidate_at IS NOT NULL`）是最后一道防线：不取锁的写入者在检查之后、插入之前抢先写入同一候选键导致唯一索引冲突时，用同一条语句、同一快照读回，规则同第 1 步，读不到才保留原冲突错误。
+    ///
+    /// 其他幂等规则：
     /// - 已有待确认记录的候选若换了阈值等条件重新检查并通过，会在同一个数据库事务内写入生效售价并向只插入审计表 `pending_auto_promotions` 写入一条审计记录（记录原待确认记录 ID、生效价版本 ID、本次 `check.id` 与复查时刻 `check.at`，按 `(channel, model, candidate_at)` 唯一），原待确认记录保留；写审计失败（例如 `check.id` 为空或含 `NUL`）时整个事务回滚，生效价也不会写入；没有待审记录的候选一次通过时不写审计；
-    /// - 生效价与自动生效审计在同一个数据库事务内写入，要么都提交要么都回滚；该事务与带候选时刻的入队使用同一把候选键咨询锁，所以并发的入队与自动生效不会交错。已转生效的同一候选再次复查命中幂等分支返回 [`ReviewOutcome::Promoted`] 时不补写审计；这同时保证若候选先经 [`Self::confirm_candidate`] 以 `effective_at == candidate_at` 人工确认后再被调用 `review_candidate`，不会把人工确认误写入自动生效审计表 `pending_auto_promotions`（审计表只记录自动生效路径）；
+    /// - 生效价与自动生效审计在同一个数据库事务内写入，要么都提交要么都回滚。已转生效的同一候选再次复查命中幂等分支返回 [`ReviewOutcome::Promoted`] 时不补写审计；这同时保证若候选先经 [`Self::confirm_candidate`] 以 `effective_at == candidate_at` 人工确认后再被调用 `review_candidate`，不会把人工确认误写入自动生效审计表 `pending_auto_promotions`（审计表只记录自动生效路径）；
     /// - `candidate_at` 为 `None` 的入队（抓取失败、映射失败、缺价）不受唯一索引约束、不去重，也不视为待审候选（同一 `(channel, model)` 后续候选一次通过时不写审计）；
     /// - 同一候选已转为生效售价（当前生效行与该候选逐字段相等），再次检查返回该生效行 [`ReviewOutcome::Promoted`]，不报错、不入队；若生效行不是该候选转出来的（例如同一时刻另有手工生效行，或候选 ID 已被其他生效时刻占用），保留原错误。
+    ///
+    /// 并发保证与部署前提：
+    /// - 保证只对本版本及以后的构建之间成立，前提是：入队与自动生效两条路径都由本版本代码自己把事务设为 `READ COMMITTED`、取同一把候选键咨询锁（`pg_advisory_xact_lock`）。键由固定命名空间 `pricing.candidate` 加带长度前缀的渠道、模型、候选时刻组成，不依赖 `search_path`、`current_schema()` 或任何表的解析结果，不同连接池、不同搜索路径取到同一把锁；加锁语句的函数名全部带 `pg_catalog.` 限定。取锁后的每条语句都能看到上一个持锁者已提交的写入，所以在这个前提下，同一候选的入队与自动生效不会交错，「通过阈值」与「被拦截阈值」两个调用并发检查同一候选，也不会留下「待确认记录加已写入的生效价」却缺审计行的结果。不同 schema 里恰好同键只会多串行一次，不影响正确性；
+    /// - 不取候选键锁的写入者（例如 `candidate_at` 为 `None` 的入队、[`Self::confirm_candidate`]、直接插入生效价）不在上述保证范围内；
+    /// - 不支持与 pricing#55（ef0ef9a）构建同时连接同一个库运行，部署本版本前必须先排空所有 #55 构建；#55 之前的版本没有任何候选键锁，同样不支持混跑。混跑时不对互斥、不交错或审计完整性做任何承诺；
+    /// - 旧锁只是尽力而为的缓解，代码里每条加锁路径仍先取旧锁、再取新锁（本版本各路径之间顺序固定，不会死锁）。旧锁的键与 #55 相同（`current_schema()` 加同样的带长度前缀的渠道、模型、候选时刻）。它不提供保护的情形包括：各实例 `current_schema()` 不同或为 NULL（NULL 时 #55 实际不取锁）；#55 会话的隔离级别高于 `READ COMMITTED`（它在等锁的语句开始时已取得快照，取到锁后仍看不到本版本已提交的写入）。待确认池里的旧构建都退役后，会在后续版本移除旧锁（暂缓项，未登记任务号）。
     ///
     /// # Errors
     ///
