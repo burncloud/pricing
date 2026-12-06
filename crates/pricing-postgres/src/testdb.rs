@@ -28,8 +28,12 @@ pub(crate) async fn create_schema(url: &str) -> String {
 }
 
 pub(crate) async fn pool_on(url: &str, search_path: String) -> sqlx::PgPool {
+    pool_with(url, search_path, 8).await
+}
+
+pub(crate) async fn pool_with(url: &str, search_path: String, max: u32) -> sqlx::PgPool {
     PgPoolOptions::new()
-        .max_connections(8)
+        .max_connections(max)
         .after_connect(move |conn, _meta| {
             let path = search_path.clone();
             Box::pin(async move {

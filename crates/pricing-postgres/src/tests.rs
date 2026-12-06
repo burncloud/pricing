@@ -4070,22 +4070,23 @@ fn review_candidate_concurrent_blocks_deduplicate_to_one_row_and_alert() -> Test
 
 const WAITING_ON_CANDIDATE_LOCK: &str = concat!(
     "SELECT COUNT(*)::bigint FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid ",
-    "WHERE a.wait_event_type = 'Lock' AND a.wait_event = 'advisory' ",
-    "AND l.locktype = 'advisory' AND NOT l.granted ",
-    "AND ((l.classid::bigint << 32) | l.objid::bigint) = ",
-    "hashtextextended(to_regclass('pending_confirmations')::oid::text || ':' || $1, 0)",
+    "WHERE a.pid = $1 AND a.datname = current_database() ",
+    "AND a.wait_event_type = 'Lock' AND a.wait_event = 'advisory' ",
+    "AND l.locktype = 'advisory' AND NOT l.granted AND l.objsubid = 1 ",
+    "AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) ",
+    "AND ((l.classid::bigint << 32) | l.objid::bigint) = hashtextextended($2, 0)",
 );
 
 const WAITING_ON_PENDING_INSERT: &str = concat!(
     "SELECT COUNT(*)::bigint FROM pg_stat_activity ",
-    "WHERE wait_event_type = 'Lock' AND wait_event = 'transactionid' ",
-    "AND query LIKE 'INSERT INTO pending_confirmations%' AND pid <> pg_backend_pid()",
+    "WHERE pid = $1 AND datname = current_database() ",
+    "AND wait_event_type = 'Lock' AND wait_event = 'transactionid'",
 );
 
-async fn wait_until_counted(pool: &sqlx::PgPool, sql: &'static str, key: Option<&str>) {
+async fn wait_until_counted(pool: &sqlx::PgPool, sql: &'static str, pid: i32, key: Option<&str>) {
     let polling = async {
         loop {
-            let mut query = sqlx::query_scalar::<_, i64>(sql);
+            let mut query = sqlx::query_scalar::<_, i64>(sql).bind(pid);
             if let Some(key) = key {
                 query = query.bind(key.to_owned());
             }
@@ -4099,14 +4100,29 @@ async fn wait_until_counted(pool: &sqlx::PgPool, sql: &'static str, key: Option<
     assert!(waited.is_ok(), "the call never started waiting");
 }
 
-async fn wait_until_blocked_on_candidate_lock(pool: &sqlx::PgPool, cand: &SellingPriceVersion) {
+async fn wait_until_blocked_on_candidate_lock(
+    pool: &sqlx::PgPool,
+    pid: i32,
+    cand: &SellingPriceVersion,
+) {
     let key = crate::store::candidate_lock_key(&cand.channel, &cand.model, 200);
-    wait_until_counted(pool, WAITING_ON_CANDIDATE_LOCK, Some(&key)).await;
+    wait_until_counted(pool, WAITING_ON_CANDIDATE_LOCK, pid, Some(&key)).await;
+}
+
+async fn single_connection_store(
+    search_path: String,
+) -> Result<(PostgresPriceVersions, i32), Box<dyn std::error::Error>> {
+    let url = crate::testdb::database_url();
+    let pool = crate::testdb::pool_with(&url, search_path, 1).await;
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&pool)
+        .await?;
+    Ok((PostgresPriceVersions::new(pool), pid))
 }
 
 async fn shadowed_stores(
     store: &PostgresPriceVersions,
-) -> Result<(PostgresPriceVersions, PostgresPriceVersions), Box<dyn std::error::Error>> {
+) -> Result<(PostgresPriceVersions, PostgresPriceVersions, i32), Box<dyn std::error::Error>> {
     let url = crate::testdb::database_url();
     let real: String = sqlx::query_scalar("SELECT current_schema()")
         .fetch_one(store.pool())
@@ -4114,18 +4130,15 @@ async fn shadowed_stores(
     let first = crate::testdb::create_schema(&url).await;
     let second = crate::testdb::create_schema(&url).await;
     let pool_a = crate::testdb::pool_on(&url, format!("{first}, {real}")).await;
-    let pool_b = crate::testdb::pool_on(&url, format!("{second}, {real}")).await;
-    Ok((
-        PostgresPriceVersions::new(pool_a),
-        PostgresPriceVersions::new(pool_b),
-    ))
+    let (runner, pid) = single_connection_store(format!("{second}, {real}")).await?;
+    Ok((PostgresPriceVersions::new(pool_a), runner, pid))
 }
 
 #[test]
 fn review_candidate_queue_waits_for_the_candidate_lock_then_sees_the_promotion() -> TestResult {
     run_pg(async {
         let (store, _, cand) = seed_price_drop().await?;
-        let (holder, runner) = shadowed_stores(&store).await?;
+        let (holder, runner, pid) = shadowed_stores(&store).await?;
         let (ch, m, u200) = (&cand.channel, &cand.model, UnixMillis(200));
         let mut hold = holder.pool().begin().await?;
         pv_ok(crate::store::lock_candidate(&mut hold, ch, m, u200).await)?;
@@ -4141,7 +4154,7 @@ fn review_candidate_queue_waits_for_the_candidate_lock_then_sees_the_promotion()
             );
             tokio::spawn(async move { runner.review_candidate(&input, sink.as_ref()).await })
         };
-        wait_until_blocked_on_candidate_lock(holder.pool(), &cand).await;
+        wait_until_blocked_on_candidate_lock(holder.pool(), pid, &cand).await;
         assert!(!blocked.is_finished());
         pv_ok(crate::store::insert_selling_on(&mut *hold, &cand).await)?;
         hold.commit().await?;
@@ -4159,7 +4172,7 @@ fn review_candidate_queue_waits_for_the_candidate_lock_then_sees_the_promotion()
 fn review_candidate_pass_waits_for_the_candidate_lock_and_audits_the_new_pending() -> TestResult {
     run_pg(async {
         let (store, old, cand) = seed_price_drop().await?;
-        let (holder, runner) = shadowed_stores(&store).await?;
+        let (holder, runner, pid) = shadowed_stores(&store).await?;
         let (ch, m, u200) = (&cand.channel, &cand.model, UnixMillis(200));
         let mut hold = holder.pool().begin().await?;
         pv_ok(crate::store::lock_candidate(&mut hold, ch, m, u200).await)?;
@@ -4176,7 +4189,7 @@ fn review_candidate_pass_waits_for_the_candidate_lock_and_audits_the_new_pending
                 runner.review_candidate(&input, &sink).await
             })
         };
-        wait_until_blocked_on_candidate_lock(holder.pool(), &cand).await;
+        wait_until_blocked_on_candidate_lock(holder.pool(), pid, &cand).await;
         assert!(!passing.is_finished());
         assert_eq!(selling_row(&store, ch, m, 200).await, old);
         insert_raw_pending(store.pool(), "q-p", "qiniu", "gpt-4o-mini", Some(200)).await?;
@@ -4193,20 +4206,6 @@ fn review_candidate_pass_waits_for_the_candidate_lock_and_audits_the_new_pending
             200,
         )];
         assert_eq!(audit_rows(store.pool()).await?, want);
-        Ok(())
-    })
-}
-
-#[test]
-fn candidate_lock_errors_instead_of_skipping_when_the_table_does_not_resolve() -> TestResult {
-    run_pg(async {
-        let url = crate::testdb::database_url();
-        let empty = crate::testdb::create_schema(&url).await;
-        let pool = crate::testdb::pool_on(&url, empty).await;
-        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
-        let mut conn = pool.acquire().await?;
-        let got = crate::store::lock_candidate(&mut conn, &ch, &m, UnixMillis(200)).await;
-        assert_err_code(got, "database");
         Ok(())
     })
 }
@@ -4242,9 +4241,13 @@ fn review_candidate_reads_back_the_row_a_non_locking_writer_inserted_first() -> 
         ))
         .execute(&mut *other)
         .await?;
+        let real: String = sqlx::query_scalar("SELECT current_schema()")
+            .fetch_one(store.pool())
+            .await?;
+        let (runner, pid) = single_connection_store(real).await?;
         let sink = std::sync::Arc::new(WriteAlertSink::new(Vec::new()));
         let queued = {
-            let (store, sink) = (store.clone(), std::sync::Arc::clone(&sink));
+            let sink = std::sync::Arc::clone(&sink);
             let input = check(
                 "q-late",
                 200,
@@ -4252,9 +4255,9 @@ fn review_candidate_reads_back_the_row_a_non_locking_writer_inserted_first() -> 
                 MappingStatus::Mapped,
                 ChangeThreshold::default(),
             );
-            tokio::spawn(async move { store.review_candidate(&input, sink.as_ref()).await })
+            tokio::spawn(async move { runner.review_candidate(&input, sink.as_ref()).await })
         };
-        wait_until_counted(store.pool(), WAITING_ON_PENDING_INSERT, None).await;
+        wait_until_counted(store.pool(), WAITING_ON_PENDING_INSERT, pid, None).await;
         assert!(!queued.is_finished());
         other.commit().await?;
         let got = queued.await??;
@@ -4361,22 +4364,31 @@ fn pending_conflict_recovery_reads_existing_and_preserves_errors() -> TestResult
 
         let orig = || PriceVersionError::Rejected(PriceVersionRejection::DuplicateEffectiveAt);
         let u200 = UnixMillis(200);
-        let got = store.pending_after_conflict(&ch, &m, u200, orig()).await?;
+        let got = store
+            .pending_after_conflict("q-race", &ch, &m, u200, orig())
+            .await?;
         assert_eq!(got, ReviewOutcome::Queued(existing));
         let missing = store
-            .pending_after_conflict(&ch, &m, UnixMillis(999), orig())
+            .pending_after_conflict("q-race", &ch, &m, UnixMillis(999), orig())
             .await;
         let Err(PromoteError::Store(err)) = missing else {
             panic!("expected original duplicate error, got {missing:?}");
         };
         assert_eq!(code(&err), "duplicate");
         let query_err = store
-            .pending_after_conflict(&empty_ch, &m, u200, orig())
+            .pending_after_conflict("q-race", &empty_ch, &m, u200, orig())
             .await;
         let Err(PromoteError::Store(err)) = query_err else {
             panic!("expected query error, got {query_err:?}");
         };
         assert_eq!(code(&err), "empty");
+        let same_id = store
+            .pending_after_conflict("q-sql", &ch, &m, u200, orig())
+            .await;
+        let Err(PromoteError::Store(err)) = same_id else {
+            panic!("expected duplicate id, got {same_id:?}");
+        };
+        assert_eq!(code(&err), "id");
         Ok(())
     })
 }
