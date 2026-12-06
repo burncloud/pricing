@@ -154,6 +154,8 @@ const INSERT_PENDING_AUTO_PROMOTION: &str = concat!(
     "VALUES ($1, $2, $3, $4, $5, $6, $7) ",
     "ON CONFLICT (channel, model, candidate_at) DO NOTHING",
 );
+const LOCK_CANDIDATE: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':' || $1, 0))";
 const INSERT_LISTING: &str = concat!(
     "INSERT INTO listing_records (channel, model, action, reason, ",
     "max_output_tokens, acted_at) ",
@@ -682,26 +684,7 @@ impl PostgresPriceVersions {
         &self,
         entry: &PendingConfirmation,
     ) -> Result<(), PriceVersionError<StoreError>> {
-        texts(&[&entry.id, &entry.channel.0, &entry.model.0])
-            .map_err(PriceVersionError::Storage)?;
-        let candidate_at = entry
-            .candidate_at
-            .map(clock)
-            .transpose()
-            .map_err(PriceVersionError::Storage)?;
-        let created_at = clock(entry.created_at).map_err(PriceVersionError::Storage)?;
-        let reasons = entry.reasons.join(",");
-        sqlx::query(INSERT_PENDING)
-            .bind(entry.id.as_str())
-            .bind(entry.channel.0.as_str())
-            .bind(entry.model.0.as_str())
-            .bind(candidate_at)
-            .bind(created_at)
-            .bind(reasons.as_str())
-            .execute(&self.pool)
-            .await
-            .map_err(|error| map_insert(error, PENDING_ID, PENDING_CANDIDATE))?;
-        Ok(())
+        insert_pending_on(&self.pool, entry).await
     }
 
     /// 列出待确认队列里的全部记录，按 `(created_at, id)` 升序排列。
@@ -722,29 +705,6 @@ impl PostgresPriceVersions {
             .map_err(PriceVersionError::Storage)
     }
 
-    pub(crate) async fn pending_for_check(
-        &self,
-        id: &str,
-        channel: &ChannelId,
-        model: &ModelId,
-        candidate_at: UnixMillis,
-    ) -> Result<Option<PendingConfirmation>, PriceVersionError<StoreError>> {
-        texts(&[id, &channel.0, &model.0]).map_err(PriceVersionError::Storage)?;
-        let candidate_at = clock(candidate_at).map_err(PriceVersionError::Storage)?;
-        let row = sqlx::query(SELECT_PENDING_FOR_CHECK)
-            .bind(id)
-            .bind(channel.0.as_str())
-            .bind(model.0.as_str())
-            .bind(candidate_at)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(storage)?;
-        row.as_ref()
-            .map(read_pending)
-            .transpose()
-            .map_err(PriceVersionError::Storage)
-    }
-
     pub(crate) async fn pending_by_candidate(
         &self,
         channel: &ChannelId,
@@ -761,6 +721,13 @@ impl PostgresPriceVersions {
         promoted_at: UnixMillis,
     ) -> Result<SellingPriceVersion, PriceVersionError<StoreError>> {
         let mut tx = self.pool.begin().await.map_err(storage)?;
+        lock_candidate(
+            &mut tx,
+            &version.channel,
+            &version.model,
+            version.effective_at,
+        )
+        .await?;
         let pending = pending_by_candidate_on(
             &mut *tx,
             &version.channel,
@@ -774,6 +741,37 @@ impl PostgresPriceVersions {
         }
         tx.commit().await.map_err(storage)?;
         Ok(version)
+    }
+
+    pub(crate) async fn enqueue_candidate(
+        &self,
+        entry: &PendingConfirmation,
+        candidate_at: UnixMillis,
+    ) -> Result<CandidateEnqueue, PriceVersionError<StoreError>> {
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        lock_candidate(&mut tx, &entry.channel, &entry.model, candidate_at).await?;
+        let existing = pending_for_check_on(
+            &mut *tx,
+            &entry.id,
+            &entry.channel,
+            &entry.model,
+            candidate_at,
+        )
+        .await?;
+        if let Some(found) = existing {
+            if found.id == entry.id {
+                return Err(PriceVersionError::Storage(StoreError::DuplicateId));
+            }
+            return Ok(CandidateEnqueue::Existing(found));
+        }
+        if let Some(live) =
+            promoted_candidate_on(&mut tx, &entry.channel, &entry.model, candidate_at).await?
+        {
+            return Ok(CandidateEnqueue::Promoted(live));
+        }
+        insert_pending_on(&mut *tx, entry).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(CandidateEnqueue::Inserted)
     }
 
     pub(crate) async fn insert_listing(
@@ -1278,7 +1276,7 @@ fn read_pending(row: &sqlx::postgres::PgRow) -> Result<PendingConfirmation, Stor
     })
 }
 
-async fn insert_selling_on<'e, E>(
+pub(crate) async fn insert_selling_on<'e, E>(
     executor: E,
     version: &SellingPriceVersion,
 ) -> Result<(), PriceVersionError<StoreError>>
@@ -1307,6 +1305,121 @@ where
         .await
         .map_err(|error| map_insert(error, SELLING_ID, SELLING_AT))?;
     Ok(())
+}
+
+pub(crate) enum CandidateEnqueue {
+    Inserted,
+    Existing(PendingConfirmation),
+    Promoted(SellingPriceVersion),
+}
+
+pub(crate) async fn lock_candidate(
+    conn: &mut sqlx::PgConnection,
+    channel: &ChannelId,
+    model: &ModelId,
+    at: UnixMillis,
+) -> Result<(), PriceVersionError<StoreError>> {
+    texts(&[&channel.0, &model.0]).map_err(PriceVersionError::Storage)?;
+    let at = clock(at).map_err(PriceVersionError::Storage)?;
+    let key = format!(
+        "{}:{}:{}:{}:{at}",
+        channel.0.len(),
+        channel.0,
+        model.0.len(),
+        model.0
+    );
+    sqlx::query(LOCK_CANDIDATE)
+        .bind(key)
+        .execute(conn)
+        .await
+        .map_err(storage)?;
+    Ok(())
+}
+
+async fn fetch_version_on(
+    conn: &mut sqlx::PgConnection,
+    sql: &'static str,
+    channel: &ChannelId,
+    model: &ModelId,
+    at: i64,
+) -> Result<Option<SellingPriceVersion>, PriceVersionError<StoreError>> {
+    let row = sqlx::query(sql)
+        .bind(channel.0.as_str())
+        .bind(model.0.as_str())
+        .bind(at)
+        .fetch_optional(conn)
+        .await
+        .map_err(storage)?;
+    row.as_ref()
+        .map(read_selling)
+        .transpose()
+        .map_err(PriceVersionError::Storage)
+}
+
+async fn promoted_candidate_on(
+    conn: &mut sqlx::PgConnection,
+    channel: &ChannelId,
+    model: &ModelId,
+    at: UnixMillis,
+) -> Result<Option<SellingPriceVersion>, PriceVersionError<StoreError>> {
+    let at = clock(at).map_err(PriceVersionError::Storage)?;
+    let live = fetch_version_on(&mut *conn, SELECT_SELLING, channel, model, at).await?;
+    let candidate = fetch_version_on(&mut *conn, SELECT_CANDIDATE, channel, model, at).await?;
+    Ok(live.filter(|row| candidate.as_ref() == Some(row)))
+}
+
+async fn insert_pending_on<'e, E>(
+    executor: E,
+    entry: &PendingConfirmation,
+) -> Result<(), PriceVersionError<StoreError>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    texts(&[&entry.id, &entry.channel.0, &entry.model.0]).map_err(PriceVersionError::Storage)?;
+    let candidate_at = entry
+        .candidate_at
+        .map(clock)
+        .transpose()
+        .map_err(PriceVersionError::Storage)?;
+    let created_at = clock(entry.created_at).map_err(PriceVersionError::Storage)?;
+    let reasons = entry.reasons.join(",");
+    sqlx::query(INSERT_PENDING)
+        .bind(entry.id.as_str())
+        .bind(entry.channel.0.as_str())
+        .bind(entry.model.0.as_str())
+        .bind(candidate_at)
+        .bind(created_at)
+        .bind(reasons.as_str())
+        .execute(executor)
+        .await
+        .map_err(|error| map_insert(error, PENDING_ID, PENDING_CANDIDATE))?;
+    Ok(())
+}
+
+async fn pending_for_check_on<'e, E>(
+    executor: E,
+    id: &str,
+    channel: &ChannelId,
+    model: &ModelId,
+    candidate_at: UnixMillis,
+) -> Result<Option<PendingConfirmation>, PriceVersionError<StoreError>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    texts(&[id, &channel.0, &model.0]).map_err(PriceVersionError::Storage)?;
+    let candidate_at = clock(candidate_at).map_err(PriceVersionError::Storage)?;
+    let row = sqlx::query(SELECT_PENDING_FOR_CHECK)
+        .bind(id)
+        .bind(channel.0.as_str())
+        .bind(model.0.as_str())
+        .bind(candidate_at)
+        .fetch_optional(executor)
+        .await
+        .map_err(storage)?;
+    row.as_ref()
+        .map(read_pending)
+        .transpose()
+        .map_err(PriceVersionError::Storage)
 }
 
 async fn pending_by_candidate_on<'e, E>(

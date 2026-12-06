@@ -8,6 +8,7 @@ use kernel::model::{ChannelId, ModelId, UnixMillis};
 use pricing_guard::{BlockReason, ChangeThreshold, FetchStatus, GuardInput, MappingStatus};
 
 use crate::promote::CandidateDecision;
+use crate::store::CandidateEnqueue;
 use crate::{PostgresPriceVersions, PromoteError, StoreError};
 
 pub use crate::store::PendingConfirmation;
@@ -152,9 +153,10 @@ impl PostgresPriceVersions {
     /// 告警只在待确认记录成功写入数据库之后才调用 `sink.alert`；入队失败时返回错误且不写告警。
     ///
     /// 幂等与去重：
-    /// - 带候选时刻的入队以 `(channel, model, candidate_at)` 去重，并由数据库部分唯一索引 `pending_confirmations_candidate_key`（`WHERE candidate_at IS NOT NULL`）兜底防并发重复：先查到已有记录且 `id != check.id`，或并发写入触发该唯一索引冲突后按 `(channel, model, candidate_at)` 读回已有记录时，均直接返回该已有记录 [`ReviewOutcome::Queued`]，不写新记录、不重复调用 `sink.alert`；若 `check.id` 已被占用，仍优先返回 `StoreError::DuplicateId`；
+    /// - 带候选时刻的入队在一个数据库事务内先取 `(channel, model, candidate_at)` 的事务级咨询锁（`pg_advisory_xact_lock`），再按该键去重；数据库部分唯一索引 `pending_confirmations_candidate_key`（`WHERE candidate_at IS NOT NULL`）仍是最后一道防线。锁内先查到已有记录且 `id != check.id` 时，直接返回该已有记录 [`ReviewOutcome::Queued`]，不写新记录、不重复调用 `sink.alert`；若 `check.id` 已被占用，仍优先返回 `StoreError::DuplicateId`；
+    /// - 同一候选的入队与自动生效在同一把锁下串行：入队拿到锁后若发现该候选已被并发调用转为生效价（当前生效行与该候选逐字段相等），返回 [`ReviewOutcome::Promoted`]，不入队、不告警，因此「通过阈值」与「被拦截阈值」两个调用并发检查同一候选，不会留下「待确认记录加已写入的生效价」却缺审计行的结果；
     /// - 已有待确认记录的候选若换了阈值等条件重新检查并通过，会在同一个数据库事务内写入生效售价并向只插入审计表 `pending_auto_promotions` 写入一条审计记录（记录原待确认记录 ID、生效价版本 ID、本次 `check.id` 与复查时刻 `check.at`，按 `(channel, model, candidate_at)` 唯一），原待确认记录保留；写审计失败（例如 `check.id` 为空或含 `NUL`）时整个事务回滚，生效价也不会写入；没有待审记录的候选一次通过时不写审计；
-    /// - 因为生效价与自动生效审计在同一个数据库事务内原子提交，不会出现生效价已写入而审计漏写的中间状态，故已转生效的同一候选再次复查命中幂等分支返回 [`ReviewOutcome::Promoted`] 时不补写审计；这同时保证若候选先经 [`Self::confirm_candidate`] 以 `effective_at == candidate_at` 人工确认后再被调用 `review_candidate`，不会把人工确认误写入自动生效审计表 `pending_auto_promotions`（审计表只记录自动生效路径）；
+    /// - 生效价与自动生效审计在同一个数据库事务内写入，要么都提交要么都回滚；该事务与带候选时刻的入队使用同一把候选键咨询锁，所以并发的入队与自动生效不会交错。已转生效的同一候选再次复查命中幂等分支返回 [`ReviewOutcome::Promoted`] 时不补写审计；这同时保证若候选先经 [`Self::confirm_candidate`] 以 `effective_at == candidate_at` 人工确认后再被调用 `review_candidate`，不会把人工确认误写入自动生效审计表 `pending_auto_promotions`（审计表只记录自动生效路径）；
     /// - `candidate_at` 为 `None` 的入队（抓取失败、映射失败、缺价）不受唯一索引约束、不去重，也不视为待审候选（同一 `(channel, model)` 后续候选一次通过时不写审计）；
     /// - 同一候选已转为生效售价（当前生效行与该候选逐字段相等），再次检查返回该生效行 [`ReviewOutcome::Promoted`]，不报错、不入队；若生效行不是该候选转出来的（例如同一时刻另有手工生效行，或候选 ID 已被其他生效时刻占用），保留原错误。
     ///
@@ -235,20 +237,6 @@ impl PostgresPriceVersions {
         reasons: &[BlockReason],
         sink: &impl AlertSink,
     ) -> Result<ReviewOutcome, PromoteError> {
-        if let Some(at) = candidate_at {
-            let existing = self
-                .pending_for_check(&check.id, &check.channel, &check.model, at)
-                .await
-                .map_err(PromoteError::Store)?;
-            if let Some(found) = existing {
-                if found.id == check.id {
-                    return Err(PromoteError::Store(PriceVersionError::Storage(
-                        StoreError::DuplicateId,
-                    )));
-                }
-                return Ok(ReviewOutcome::Queued(found));
-            }
-        }
         let entry = PendingConfirmation {
             id: check.id.clone(),
             channel: check.channel.clone(),
@@ -257,7 +245,21 @@ impl PostgresPriceVersions {
             created_at: check.at,
             reasons: reasons.iter().map(BlockReason::code).collect(),
         };
-        self.insert_pending_or_existing(entry, sink).await
+        let Some(at) = candidate_at else {
+            return self.insert_pending_or_existing(entry, sink).await;
+        };
+        match self
+            .enqueue_candidate(&entry, at)
+            .await
+            .map_err(PromoteError::Store)?
+        {
+            CandidateEnqueue::Inserted => {
+                sink.alert(&entry);
+                Ok(ReviewOutcome::Queued(entry))
+            }
+            CandidateEnqueue::Existing(found) => Ok(ReviewOutcome::Queued(found)),
+            CandidateEnqueue::Promoted(live) => Ok(ReviewOutcome::Promoted(live)),
+        }
     }
 
     pub(crate) async fn insert_pending_or_existing(
