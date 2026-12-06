@@ -154,8 +154,11 @@ const INSERT_PENDING_AUTO_PROMOTION: &str = concat!(
     "VALUES ($1, $2, $3, $4, $5, $6, $7) ",
     "ON CONFLICT (channel, model, candidate_at) DO NOTHING",
 );
-const LOCK_CANDIDATE: &str =
-    "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':' || $1, 0))";
+const LOCK_CANDIDATE: &str = concat!(
+    "SELECT pg_advisory_xact_lock(hashtextextended(relation::text || ':' || $1, 0)) ",
+    "FROM (SELECT to_regclass('pending_confirmations')::oid AS relation) AS resolved ",
+    "WHERE relation IS NOT NULL",
+);
 const INSERT_LISTING: &str = concat!(
     "INSERT INTO listing_records (channel, model, action, reason, ",
     "max_output_tokens, acted_at) ",
@@ -1313,6 +1316,16 @@ pub(crate) enum CandidateEnqueue {
     Promoted(SellingPriceVersion),
 }
 
+pub(crate) fn candidate_lock_key(channel: &ChannelId, model: &ModelId, at: i64) -> String {
+    format!(
+        "{}:{}:{}:{}:{at}",
+        channel.0.len(),
+        channel.0,
+        model.0.len(),
+        model.0
+    )
+}
+
 pub(crate) async fn lock_candidate(
     conn: &mut sqlx::PgConnection,
     channel: &ChannelId,
@@ -1321,18 +1334,17 @@ pub(crate) async fn lock_candidate(
 ) -> Result<(), PriceVersionError<StoreError>> {
     texts(&[&channel.0, &model.0]).map_err(PriceVersionError::Storage)?;
     let at = clock(at).map_err(PriceVersionError::Storage)?;
-    let key = format!(
-        "{}:{}:{}:{}:{at}",
-        channel.0.len(),
-        channel.0,
-        model.0.len(),
-        model.0
-    );
-    sqlx::query(LOCK_CANDIDATE)
-        .bind(key)
+    let locked = sqlx::query(LOCK_CANDIDATE)
+        .bind(candidate_lock_key(channel, model, at))
         .execute(conn)
         .await
-        .map_err(storage)?;
+        .map_err(storage)?
+        .rows_affected();
+    if locked == 0 {
+        return Err(storage(sqlx::Error::Protocol(
+            "pending_confirmations 在当前 search_path 下不存在，无法取候选键锁".into(),
+        )));
+    }
     Ok(())
 }
 

@@ -4068,21 +4068,70 @@ fn review_candidate_concurrent_blocks_deduplicate_to_one_row_and_alert() -> Test
     })
 }
 
-async fn assert_waits_for_lock<T>(handle: &mut tokio::task::JoinHandle<T>) {
-    let waited = tokio::time::timeout(std::time::Duration::from_millis(300), handle).await;
-    assert!(waited.is_err(), "the call must wait for the candidate lock");
+const WAITING_ON_CANDIDATE_LOCK: &str = concat!(
+    "SELECT COUNT(*)::bigint FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid ",
+    "WHERE a.wait_event_type = 'Lock' AND a.wait_event = 'advisory' ",
+    "AND l.locktype = 'advisory' AND NOT l.granted ",
+    "AND ((l.classid::bigint << 32) | l.objid::bigint) = ",
+    "hashtextextended(to_regclass('pending_confirmations')::oid::text || ':' || $1, 0)",
+);
+
+const WAITING_ON_PENDING_INSERT: &str = concat!(
+    "SELECT COUNT(*)::bigint FROM pg_stat_activity ",
+    "WHERE wait_event_type = 'Lock' AND wait_event = 'transactionid' ",
+    "AND query LIKE 'INSERT INTO pending_confirmations%' AND pid <> pg_backend_pid()",
+);
+
+async fn wait_until_counted(pool: &sqlx::PgPool, sql: &'static str, key: Option<&str>) {
+    let polling = async {
+        loop {
+            let mut query = sqlx::query_scalar::<_, i64>(sql);
+            if let Some(key) = key {
+                query = query.bind(key.to_owned());
+            }
+            if query.fetch_one(pool).await.expect("poll waiters") > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(10), polling).await;
+    assert!(waited.is_ok(), "the call never started waiting");
+}
+
+async fn wait_until_blocked_on_candidate_lock(pool: &sqlx::PgPool, cand: &SellingPriceVersion) {
+    let key = crate::store::candidate_lock_key(&cand.channel, &cand.model, 200);
+    wait_until_counted(pool, WAITING_ON_CANDIDATE_LOCK, Some(&key)).await;
+}
+
+async fn shadowed_stores(
+    store: &PostgresPriceVersions,
+) -> Result<(PostgresPriceVersions, PostgresPriceVersions), Box<dyn std::error::Error>> {
+    let url = crate::testdb::database_url();
+    let real: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(store.pool())
+        .await?;
+    let first = crate::testdb::create_schema(&url).await;
+    let second = crate::testdb::create_schema(&url).await;
+    let pool_a = crate::testdb::pool_on(&url, format!("{first}, {real}")).await;
+    let pool_b = crate::testdb::pool_on(&url, format!("{second}, {real}")).await;
+    Ok((
+        PostgresPriceVersions::new(pool_a),
+        PostgresPriceVersions::new(pool_b),
+    ))
 }
 
 #[test]
 fn review_candidate_queue_waits_for_the_candidate_lock_then_sees_the_promotion() -> TestResult {
     run_pg(async {
         let (store, _, cand) = seed_price_drop().await?;
+        let (holder, runner) = shadowed_stores(&store).await?;
         let (ch, m, u200) = (&cand.channel, &cand.model, UnixMillis(200));
-        let mut hold = store.pool().begin().await?;
+        let mut hold = holder.pool().begin().await?;
         pv_ok(crate::store::lock_candidate(&mut hold, ch, m, u200).await)?;
         let sink = std::sync::Arc::new(WriteAlertSink::new(Vec::new()));
-        let mut blocked = {
-            let (store, sink) = (store.clone(), std::sync::Arc::clone(&sink));
+        let blocked = {
+            let sink = std::sync::Arc::clone(&sink);
             let input = check(
                 "q-b",
                 200,
@@ -4090,9 +4139,10 @@ fn review_candidate_queue_waits_for_the_candidate_lock_then_sees_the_promotion()
                 MappingStatus::Mapped,
                 ChangeThreshold::default(),
             );
-            tokio::spawn(async move { store.review_candidate(&input, sink.as_ref()).await })
+            tokio::spawn(async move { runner.review_candidate(&input, sink.as_ref()).await })
         };
-        assert_waits_for_lock(&mut blocked).await;
+        wait_until_blocked_on_candidate_lock(holder.pool(), &cand).await;
+        assert!(!blocked.is_finished());
         pv_ok(crate::store::insert_selling_on(&mut *hold, &cand).await)?;
         hold.commit().await?;
         assert_eq!(blocked.await??, ReviewOutcome::Promoted(cand.clone()));
@@ -4109,11 +4159,11 @@ fn review_candidate_queue_waits_for_the_candidate_lock_then_sees_the_promotion()
 fn review_candidate_pass_waits_for_the_candidate_lock_and_audits_the_new_pending() -> TestResult {
     run_pg(async {
         let (store, old, cand) = seed_price_drop().await?;
+        let (holder, runner) = shadowed_stores(&store).await?;
         let (ch, m, u200) = (&cand.channel, &cand.model, UnixMillis(200));
-        let mut hold = store.pool().begin().await?;
+        let mut hold = holder.pool().begin().await?;
         pv_ok(crate::store::lock_candidate(&mut hold, ch, m, u200).await)?;
-        let mut passing = {
-            let store = store.clone();
+        let passing = {
             let input = check(
                 "q-a",
                 200,
@@ -4123,10 +4173,11 @@ fn review_candidate_pass_waits_for_the_candidate_lock_and_audits_the_new_pending
             );
             tokio::spawn(async move {
                 let sink = WriteAlertSink::new(Vec::new());
-                store.review_candidate(&input, &sink).await
+                runner.review_candidate(&input, &sink).await
             })
         };
-        assert_waits_for_lock(&mut passing).await;
+        wait_until_blocked_on_candidate_lock(holder.pool(), &cand).await;
+        assert!(!passing.is_finished());
         assert_eq!(selling_row(&store, ch, m, 200).await, old);
         insert_raw_pending(store.pool(), "q-p", "qiniu", "gpt-4o-mini", Some(200)).await?;
         hold.commit().await?;
@@ -4142,6 +4193,78 @@ fn review_candidate_pass_waits_for_the_candidate_lock_and_audits_the_new_pending
             200,
         )];
         assert_eq!(audit_rows(store.pool()).await?, want);
+        Ok(())
+    })
+}
+
+#[test]
+fn candidate_lock_errors_instead_of_skipping_when_the_table_does_not_resolve() -> TestResult {
+    run_pg(async {
+        let url = crate::testdb::database_url();
+        let empty = crate::testdb::create_schema(&url).await;
+        let pool = crate::testdb::pool_on(&url, empty).await;
+        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
+        let mut conn = pool.acquire().await?;
+        let got = crate::store::lock_candidate(&mut conn, &ch, &m, UnixMillis(200)).await;
+        assert_err_code(got, "database");
+        Ok(())
+    })
+}
+
+#[test]
+fn candidate_locks_of_different_candidates_do_not_block_each_other() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
+        let mut hold = store.pool().begin().await?;
+        pv_ok(crate::store::lock_candidate(&mut hold, &ch, &m, UnixMillis(200)).await)?;
+        let (other_ch, other_m) = (ChannelId("direct".into()), ModelId("gpt-4o".into()));
+        let others = [(&ch, &m, 300), (&other_ch, &m, 200), (&ch, &other_m, 200)];
+        for (channel, model, at) in others {
+            let mut tx = store.pool().begin().await?;
+            let locking = crate::store::lock_candidate(&mut tx, channel, model, UnixMillis(at));
+            let waited = tokio::time::timeout(std::time::Duration::from_secs(10), locking).await;
+            pv_ok(waited.expect("a different candidate must not wait for the held lock"))?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_reads_back_the_row_a_non_locking_writer_inserted_first() -> TestResult {
+    run_pg(async {
+        let (store, _, _) = seed_price_drop().await?;
+        let mut other = store.pool().begin().await?;
+        sqlx::query(concat!(
+            "INSERT INTO pending_confirmations ",
+            "(id, channel, model, candidate_at, created_at, reasons) ",
+            "VALUES ('q-other', 'qiniu', 'gpt-4o-mini', 200, 200, 'price_change:input')",
+        ))
+        .execute(&mut *other)
+        .await?;
+        let sink = std::sync::Arc::new(WriteAlertSink::new(Vec::new()));
+        let queued = {
+            let (store, sink) = (store.clone(), std::sync::Arc::clone(&sink));
+            let input = check(
+                "q-late",
+                200,
+                FetchStatus::Succeeded,
+                MappingStatus::Mapped,
+                ChangeThreshold::default(),
+            );
+            tokio::spawn(async move { store.review_candidate(&input, sink.as_ref()).await })
+        };
+        wait_until_counted(store.pool(), WAITING_ON_PENDING_INSERT, None).await;
+        assert!(!queued.is_finished());
+        other.commit().await?;
+        let got = queued.await??;
+        let ReviewOutcome::Queued(entry) = got else {
+            panic!("expected queued, got {got:?}");
+        };
+        assert_eq!(entry.id, "q-other");
+        assert_eq!(pv_ok(store.pending_confirmations().await)?, vec![entry]);
+        let sink = std::sync::Arc::try_unwrap(sink).expect("single owner");
+        assert_eq!(alert_text(sink)?, "");
         Ok(())
     })
 }
