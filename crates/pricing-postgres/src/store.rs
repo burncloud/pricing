@@ -156,11 +156,12 @@ const INSERT_PENDING_AUTO_PROMOTION: &str = concat!(
 );
 const LOCK_CANDIDATE: &str = concat!(
     "SELECT pg_catalog.pg_advisory_xact_lock(",
-    "pg_catalog.hashtextextended($1::text, 0::bigint))",
+    "pg_catalog.hashtextextended($1::pg_catalog.text, 0::pg_catalog.int8))",
 );
 const LOCK_LEGACY_CANDIDATE: &str = concat!(
     "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(",
-    "pg_catalog.concat(pg_catalog.current_schema(), ':', $1::text), 0::bigint))",
+    "pg_catalog.concat(pg_catalog.current_schema(), ':', $1::pg_catalog.text), ",
+    "0::pg_catalog.int8))",
 );
 const CANDIDATE_LOCK_NAMESPACE: &str = "pricing.candidate";
 const READ_COMMITTED: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";

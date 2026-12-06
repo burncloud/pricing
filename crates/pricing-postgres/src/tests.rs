@@ -4153,6 +4153,9 @@ async fn single_connection_store(
     let pool = crate::testdb::pool_with(&url, search_path, 1).await;
     let mut conn = pool.acquire().await?;
     let pid = backend_pid(&mut conn).await?;
+    sqlx::query("SET default_transaction_isolation = 'repeatable read'")
+        .execute(&mut *conn)
+        .await?;
     drop(conn);
     Ok((PostgresPriceVersions::new(pool), pid))
 }
@@ -4400,6 +4403,61 @@ fn review_candidate_sees_a_committed_promotion_even_when_the_default_isolation_i
         hold.commit().await?;
         assert_eq!(blocked.await??, ReviewOutcome::Promoted(cand.clone()));
         assert_eq!(count(store.pool(), "pending_confirmations").await, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn candidate_lock_keys_ignore_a_text_domain_that_shadows_the_builtin_type() -> TestResult {
+    run_pg(async {
+        let at = 7_010;
+        let (store, _, cand) = seed_price_drop_at(at).await?;
+        let url = crate::testdb::database_url();
+        let (real, evil) = (
+            current_schema(&store).await?,
+            crate::testdb::create_schema(&url).await,
+        );
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DOMAIN {evil}.text AS character(1)"
+        )))
+        .execute(store.pool())
+        .await?;
+        let (runner, _) = single_connection_store(format!("{evil}, {real}, pg_catalog")).await?;
+        let mut tx = runner.pool().begin().await?;
+        let cut: i32 = sqlx::query_scalar("SELECT pg_catalog.length($1::text)")
+            .bind("abc")
+            .fetch_one(&mut *tx)
+            .await?;
+        assert_eq!(
+            cut, 1,
+            "the shadowing domain must truncate unqualified text casts"
+        );
+        let (ch, m) = (&cand.channel, &cand.model);
+        pv_ok(crate::store::lock_candidate(&mut tx, ch, m, UnixMillis(at)).await)?;
+        let pid = backend_pid(&mut tx).await?;
+        let keys = [
+            format!("{evil}:5:qiniu:11:gpt-4o-mini:{at}"),
+            format!("pricing.candidate:5:qiniu:11:gpt-4o-mini:{at}"),
+        ];
+        let mut want = Vec::new();
+        for key in keys {
+            let id: i64 = sqlx::query_scalar("SELECT hashtextextended($1, 0)")
+                .bind(key)
+                .fetch_one(store.pool())
+                .await?;
+            want.push(id);
+        }
+        for id in want {
+            let held: i64 = sqlx::query_scalar(HELD_BY_BACKEND)
+                .bind(vec![id])
+                .bind(pid)
+                .fetch_one(store.pool())
+                .await?;
+            assert_eq!(
+                held, 1,
+                "lock {id} with the shadowing domain in the search path"
+            );
+        }
         Ok(())
     })
 }
