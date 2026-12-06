@@ -154,8 +154,17 @@ const INSERT_PENDING_AUTO_PROMOTION: &str = concat!(
     "VALUES ($1, $2, $3, $4, $5, $6, $7) ",
     "ON CONFLICT (channel, model, candidate_at) DO NOTHING",
 );
-const LOCK_CANDIDATE: &str =
-    "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':' || $1, 0))";
+const LOCK_CANDIDATE: &str = concat!(
+    "SELECT pg_catalog.pg_advisory_xact_lock(",
+    "pg_catalog.hashtextextended($1::pg_catalog.text, 0::pg_catalog.int8))",
+);
+const LOCK_LEGACY_CANDIDATE: &str = concat!(
+    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(",
+    "pg_catalog.concat(pg_catalog.current_schema(), ':', $1::pg_catalog.text), ",
+    "0::pg_catalog.int8))",
+);
+const CANDIDATE_LOCK_NAMESPACE: &str = "pricing.candidate";
+const READ_COMMITTED: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
 const INSERT_LISTING: &str = concat!(
     "INSERT INTO listing_records (channel, model, action, reason, ",
     "max_output_tokens, acted_at) ",
@@ -705,6 +714,7 @@ impl PostgresPriceVersions {
             .map_err(PriceVersionError::Storage)
     }
 
+    #[cfg(test)]
     pub(crate) async fn pending_by_candidate(
         &self,
         channel: &ChannelId,
@@ -720,26 +730,9 @@ impl PostgresPriceVersions {
         check_id: &str,
         promoted_at: UnixMillis,
     ) -> Result<SellingPriceVersion, PriceVersionError<StoreError>> {
-        let mut tx = self.pool.begin().await.map_err(storage)?;
-        lock_candidate(
-            &mut tx,
-            &version.channel,
-            &version.model,
-            version.effective_at,
-        )
-        .await?;
-        let pending = pending_by_candidate_on(
-            &mut *tx,
-            &version.channel,
-            &version.model,
-            version.effective_at,
-        )
-        .await?;
-        insert_selling_on(&mut *tx, &version).await?;
-        if let Some(entry) = pending {
-            record_auto_promotion(&mut *tx, &entry.id, &version, check_id, promoted_at).await?;
-        }
-        tx.commit().await.map_err(storage)?;
+        let mut tx = self.begin_read_committed().await?;
+        let written = promote_locked(&mut tx, &version, check_id, promoted_at).await;
+        finish(tx, written).await?;
         Ok(version)
     }
 
@@ -748,30 +741,30 @@ impl PostgresPriceVersions {
         entry: &PendingConfirmation,
         candidate_at: UnixMillis,
     ) -> Result<CandidateEnqueue, PriceVersionError<StoreError>> {
+        let mut tx = self.begin_read_committed().await?;
+        let outcome = enqueue_locked(&mut tx, entry, candidate_at).await;
+        finish(tx, outcome).await
+    }
+
+    async fn begin_read_committed(
+        &self,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, PriceVersionError<StoreError>> {
         let mut tx = self.pool.begin().await.map_err(storage)?;
-        lock_candidate(&mut tx, &entry.channel, &entry.model, candidate_at).await?;
-        let existing = pending_for_check_on(
-            &mut *tx,
-            &entry.id,
-            &entry.channel,
-            &entry.model,
-            candidate_at,
-        )
-        .await?;
-        if let Some(found) = existing {
-            if found.id == entry.id {
-                return Err(PriceVersionError::Storage(StoreError::DuplicateId));
-            }
-            return Ok(CandidateEnqueue::Existing(found));
-        }
-        if let Some(live) =
-            promoted_candidate_on(&mut tx, &entry.channel, &entry.model, candidate_at).await?
-        {
-            return Ok(CandidateEnqueue::Promoted(live));
-        }
-        insert_pending_on(&mut *tx, entry).await?;
-        tx.commit().await.map_err(storage)?;
-        Ok(CandidateEnqueue::Inserted)
+        sqlx::query(READ_COMMITTED)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        Ok(tx)
+    }
+
+    pub(crate) async fn pending_for_check(
+        &self,
+        id: &str,
+        channel: &ChannelId,
+        model: &ModelId,
+        candidate_at: UnixMillis,
+    ) -> Result<Option<PendingConfirmation>, PriceVersionError<StoreError>> {
+        pending_for_check_on(&self.pool, id, channel, model, candidate_at).await
     }
 
     pub(crate) async fn insert_listing(
@@ -1313,6 +1306,23 @@ pub(crate) enum CandidateEnqueue {
     Promoted(SellingPriceVersion),
 }
 
+pub(crate) fn legacy_candidate_lock_key(channel: &ChannelId, model: &ModelId, at: i64) -> String {
+    format!(
+        "{}:{}:{}:{}:{at}",
+        channel.0.len(),
+        channel.0,
+        model.0.len(),
+        model.0
+    )
+}
+
+pub(crate) fn candidate_lock_key(channel: &ChannelId, model: &ModelId, at: i64) -> String {
+    format!(
+        "{CANDIDATE_LOCK_NAMESPACE}:{}",
+        legacy_candidate_lock_key(channel, model, at)
+    )
+}
+
 pub(crate) async fn lock_candidate(
     conn: &mut sqlx::PgConnection,
     channel: &ChannelId,
@@ -1321,19 +1331,89 @@ pub(crate) async fn lock_candidate(
 ) -> Result<(), PriceVersionError<StoreError>> {
     texts(&[&channel.0, &model.0]).map_err(PriceVersionError::Storage)?;
     let at = clock(at).map_err(PriceVersionError::Storage)?;
-    let key = format!(
-        "{}:{}:{}:{}:{at}",
-        channel.0.len(),
-        channel.0,
-        model.0.len(),
-        model.0
-    );
+    sqlx::query(LOCK_LEGACY_CANDIDATE)
+        .bind(legacy_candidate_lock_key(channel, model, at))
+        .execute(&mut *conn)
+        .await
+        .map_err(storage)?;
     sqlx::query(LOCK_CANDIDATE)
-        .bind(key)
+        .bind(candidate_lock_key(channel, model, at))
         .execute(conn)
         .await
         .map_err(storage)?;
     Ok(())
+}
+
+async fn finish<T>(
+    tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    result: Result<T, PriceVersionError<StoreError>>,
+) -> Result<T, PriceVersionError<StoreError>> {
+    match result {
+        Ok(value) => {
+            tx.commit().await.map_err(storage)?;
+            Ok(value)
+        }
+        Err(error) => {
+            tx.rollback().await.ok();
+            Err(error)
+        }
+    }
+}
+
+async fn promote_locked(
+    conn: &mut sqlx::PgConnection,
+    version: &SellingPriceVersion,
+    check_id: &str,
+    promoted_at: UnixMillis,
+) -> Result<(), PriceVersionError<StoreError>> {
+    lock_candidate(
+        &mut *conn,
+        &version.channel,
+        &version.model,
+        version.effective_at,
+    )
+    .await?;
+    let pending = pending_by_candidate_on(
+        &mut *conn,
+        &version.channel,
+        &version.model,
+        version.effective_at,
+    )
+    .await?;
+    insert_selling_on(&mut *conn, version).await?;
+    if let Some(entry) = pending {
+        record_auto_promotion(&mut *conn, &entry.id, version, check_id, promoted_at).await?;
+    }
+    Ok(())
+}
+
+async fn enqueue_locked(
+    conn: &mut sqlx::PgConnection,
+    entry: &PendingConfirmation,
+    candidate_at: UnixMillis,
+) -> Result<CandidateEnqueue, PriceVersionError<StoreError>> {
+    lock_candidate(&mut *conn, &entry.channel, &entry.model, candidate_at).await?;
+    let existing = pending_for_check_on(
+        &mut *conn,
+        &entry.id,
+        &entry.channel,
+        &entry.model,
+        candidate_at,
+    )
+    .await?;
+    if let Some(found) = existing {
+        if found.id == entry.id {
+            return Err(PriceVersionError::Storage(StoreError::DuplicateId));
+        }
+        return Ok(CandidateEnqueue::Existing(found));
+    }
+    if let Some(live) =
+        promoted_candidate_on(&mut *conn, &entry.channel, &entry.model, candidate_at).await?
+    {
+        return Ok(CandidateEnqueue::Promoted(live));
+    }
+    insert_pending_on(&mut *conn, entry).await?;
+    Ok(CandidateEnqueue::Inserted)
 }
 
 async fn fetch_version_on(

@@ -2159,6 +2159,10 @@ type Seed = (
 );
 
 async fn seed_price_drop() -> Result<Seed, Box<dyn std::error::Error>> {
+    seed_price_drop_at(200).await
+}
+
+async fn seed_price_drop_at(at: u64) -> Result<Seed, Box<dyn std::error::Error>> {
     let store = fresh_store().await?;
     let p0 = prices(Currency::Usd, 1_000_000_000, 200_000_000, 4_000_000_000);
     let p1 = prices(Currency::Usd, 400_000_000, 80_000_000, 1_600_000_000);
@@ -2166,7 +2170,8 @@ async fn seed_price_drop() -> Result<Seed, Box<dyn std::error::Error>> {
     pv_ok(store.insert_official(official("o-150", 150, p1)).await)?;
     let old = selling("s-100", 100, p0);
     pv_ok(store.insert_selling(old.clone()).await)?;
-    let cand = propose_at(&store, "qiniu", ratio(1, 1), 200, "c-200").await?;
+    let cand_id = format!("c-{at}");
+    let cand = propose_at(&store, "qiniu", ratio(1, 1), at, &cand_id).await?;
     Ok((store, old, cand))
 }
 
@@ -4068,31 +4073,145 @@ fn review_candidate_concurrent_blocks_deduplicate_to_one_row_and_alert() -> Test
     })
 }
 
-async fn assert_waits_for_lock<T>(handle: &mut tokio::task::JoinHandle<T>) {
-    let waited = tokio::time::timeout(std::time::Duration::from_millis(300), handle).await;
-    assert!(waited.is_err(), "the call must wait for the candidate lock");
+const LEGACY_LOCK_SQL: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':' || $1, 0))";
+
+const LEGACY_KEY_SQL: &str = "SELECT hashtextextended(current_schema() || ':' || $1, 0)";
+
+const WAITING_ON_ADVISORY_LOCK: &str = concat!(
+    "SELECT COUNT(*)::bigint FROM pg_catalog.pg_stat_activity a ",
+    "JOIN pg_catalog.pg_locks l ON l.pid = a.pid ",
+    "WHERE a.pid = $1 AND a.datname = pg_catalog.current_database() ",
+    "AND a.wait_event_type = 'Lock' AND a.wait_event = 'advisory' ",
+    "AND l.locktype = 'advisory' AND NOT l.granted AND l.objsubid = 1 ",
+    "AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d ",
+    "WHERE d.datname = pg_catalog.current_database()) ",
+    "AND $2 = ANY(pg_catalog.pg_blocking_pids(a.pid))",
+);
+
+const WAITING_ON_TRANSACTION: &str = concat!(
+    "SELECT COUNT(*)::bigint FROM pg_catalog.pg_stat_activity a ",
+    "WHERE a.pid = $1 AND a.datname = pg_catalog.current_database() ",
+    "AND a.wait_event_type = 'Lock' AND a.wait_event = 'transactionid' ",
+    "AND $2 = ANY(pg_catalog.pg_blocking_pids(a.pid))",
+);
+
+const HELD_BY_BACKEND: &str = concat!(
+    "SELECT COUNT(*)::bigint FROM pg_catalog.pg_locks l ",
+    "WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 AND l.pid = $2 ",
+    "AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d ",
+    "WHERE d.datname = pg_catalog.current_database()) ",
+    "AND ((l.classid::bigint << 32) | l.objid::bigint) = ANY($1)",
+);
+
+const HELD_BY_ANY_BACKEND: &str = concat!(
+    "SELECT COUNT(*)::bigint FROM pg_catalog.pg_locks l ",
+    "WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 ",
+    "AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d ",
+    "WHERE d.datname = pg_catalog.current_database()) ",
+    "AND ((l.classid::bigint << 32) | l.objid::bigint) = ANY($1)",
+);
+
+async fn wait_until_blocked(pool: &sqlx::PgPool, sql: &'static str, waiter: i32, holder: i32) {
+    let polling = async {
+        loop {
+            let blocked = sqlx::query_scalar::<_, i64>(sql)
+                .bind(waiter)
+                .bind(holder)
+                .fetch_one(pool)
+                .await
+                .expect("poll waiters");
+            if blocked > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let polled = tokio::time::timeout(std::time::Duration::from_secs(10), polling).await;
+    assert!(
+        polled.is_ok(),
+        "the call never started waiting for the holder"
+    );
+}
+
+async fn backend_pid(conn: &mut sqlx::PgConnection) -> Result<i32, sqlx::Error> {
+    sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
+        .fetch_one(conn)
+        .await
+}
+
+async fn current_schema(store: &PostgresPriceVersions) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(store.pool())
+        .await
+}
+
+async fn single_connection_store(
+    search_path: String,
+) -> Result<(PostgresPriceVersions, i32), Box<dyn std::error::Error>> {
+    let url = crate::testdb::database_url();
+    let pool = crate::testdb::pool_with(&url, search_path, 1).await;
+    let mut conn = pool.acquire().await?;
+    let pid = backend_pid(&mut conn).await?;
+    sqlx::query("SET default_transaction_isolation = 'repeatable read'")
+        .execute(&mut *conn)
+        .await?;
+    drop(conn);
+    Ok((PostgresPriceVersions::new(pool), pid))
+}
+
+async fn shadowed_stores(
+    store: &PostgresPriceVersions,
+) -> Result<(PostgresPriceVersions, PostgresPriceVersions, i32), Box<dyn std::error::Error>> {
+    let url = crate::testdb::database_url();
+    let real = current_schema(store).await?;
+    let first = crate::testdb::create_schema(&url).await;
+    let second = crate::testdb::create_schema(&url).await;
+    let pool_a = crate::testdb::pool_on(&url, format!("{first}, {real}")).await;
+    let (runner, pid) = single_connection_store(format!("{second}, {real}")).await?;
+    Ok((PostgresPriceVersions::new(pool_a), runner, pid))
+}
+
+async fn candidate_lock_ids(
+    store: &PostgresPriceVersions,
+    legacy_key: &str,
+    new_key: &str,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let legacy = sqlx::query_scalar(LEGACY_KEY_SQL)
+        .bind(legacy_key)
+        .fetch_one(store.pool())
+        .await?;
+    let new = sqlx::query_scalar("SELECT hashtextextended($1, 0)")
+        .bind(new_key)
+        .fetch_one(store.pool())
+        .await?;
+    Ok(vec![legacy, new])
 }
 
 #[test]
 fn review_candidate_queue_waits_for_the_candidate_lock_then_sees_the_promotion() -> TestResult {
     run_pg(async {
-        let (store, _, cand) = seed_price_drop().await?;
-        let (ch, m, u200) = (&cand.channel, &cand.model, UnixMillis(200));
-        let mut hold = store.pool().begin().await?;
-        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, u200).await)?;
+        let at = 7_001;
+        let (store, _, cand) = seed_price_drop_at(at).await?;
+        let (holder, runner, pid) = shadowed_stores(&store).await?;
+        let (ch, m) = (&cand.channel, &cand.model);
+        let mut hold = holder.pool().begin().await?;
+        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, UnixMillis(at)).await)?;
+        let holder_pid = backend_pid(&mut hold).await?;
         let sink = std::sync::Arc::new(WriteAlertSink::new(Vec::new()));
-        let mut blocked = {
-            let (store, sink) = (store.clone(), std::sync::Arc::clone(&sink));
+        let blocked = {
+            let sink = std::sync::Arc::clone(&sink);
             let input = check(
                 "q-b",
-                200,
+                at,
                 FetchStatus::Succeeded,
                 MappingStatus::Mapped,
                 ChangeThreshold::default(),
             );
-            tokio::spawn(async move { store.review_candidate(&input, sink.as_ref()).await })
+            tokio::spawn(async move { runner.review_candidate(&input, sink.as_ref()).await })
         };
-        assert_waits_for_lock(&mut blocked).await;
+        wait_until_blocked(holder.pool(), WAITING_ON_ADVISORY_LOCK, pid, holder_pid).await;
+        assert!(!blocked.is_finished());
         pv_ok(crate::store::insert_selling_on(&mut *hold, &cand).await)?;
         hold.commit().await?;
         assert_eq!(blocked.await??, ReviewOutcome::Promoted(cand.clone()));
@@ -4108,40 +4227,338 @@ fn review_candidate_queue_waits_for_the_candidate_lock_then_sees_the_promotion()
 #[test]
 fn review_candidate_pass_waits_for_the_candidate_lock_and_audits_the_new_pending() -> TestResult {
     run_pg(async {
-        let (store, old, cand) = seed_price_drop().await?;
-        let (ch, m, u200) = (&cand.channel, &cand.model, UnixMillis(200));
-        let mut hold = store.pool().begin().await?;
-        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, u200).await)?;
-        let mut passing = {
-            let store = store.clone();
+        let (at, at_i) = (7_002_u64, 7_002_i64);
+        let (store, old, cand) = seed_price_drop_at(at).await?;
+        let (holder, runner, pid) = shadowed_stores(&store).await?;
+        let (ch, m) = (&cand.channel, &cand.model);
+        let mut hold = holder.pool().begin().await?;
+        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, UnixMillis(at)).await)?;
+        let holder_pid = backend_pid(&mut hold).await?;
+        let passing = {
             let input = check(
                 "q-a",
-                200,
+                at,
                 FetchStatus::Succeeded,
                 MappingStatus::Mapped,
                 ChangeThreshold::new(70)?,
             );
             tokio::spawn(async move {
                 let sink = WriteAlertSink::new(Vec::new());
-                store.review_candidate(&input, &sink).await
+                runner.review_candidate(&input, &sink).await
             })
         };
-        assert_waits_for_lock(&mut passing).await;
-        assert_eq!(selling_row(&store, ch, m, 200).await, old);
-        insert_raw_pending(store.pool(), "q-p", "qiniu", "gpt-4o-mini", Some(200)).await?;
+        wait_until_blocked(holder.pool(), WAITING_ON_ADVISORY_LOCK, pid, holder_pid).await;
+        assert!(!passing.is_finished());
+        assert_eq!(selling_row(&store, ch, m, at).await, old);
+        insert_raw_pending(store.pool(), "q-p", "qiniu", "gpt-4o-mini", Some(at_i)).await?;
         hold.commit().await?;
         assert_eq!(passing.await??, ReviewOutcome::Promoted(cand.clone()));
-        assert_eq!(selling_row(&store, ch, m, 200).await, cand);
+        assert_eq!(selling_row(&store, ch, m, at).await, cand);
         let want = vec![(
             "q-p".to_owned(),
             "qiniu".to_owned(),
             "gpt-4o-mini".to_owned(),
-            200,
-            "c-200".to_owned(),
+            at_i,
+            cand.id.0.clone(),
             "q-a".to_owned(),
-            200,
+            at_i,
         )];
         assert_eq!(audit_rows(store.pool()).await?, want);
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_waits_for_a_locker_that_only_takes_the_legacy_candidate_lock() -> TestResult {
+    run_pg(async {
+        let at = 7_003;
+        let (store, _, cand) = seed_price_drop_at(at).await?;
+        let (runner, pid) = single_connection_store(current_schema(&store).await?).await?;
+        let legacy_key = "5:qiniu:11:gpt-4o-mini:7003";
+        let mut hold = store.pool().begin().await?;
+        sqlx::query(LEGACY_LOCK_SQL)
+            .bind(legacy_key)
+            .execute(&mut *hold)
+            .await?;
+        let holder_pid = backend_pid(&mut hold).await?;
+        let sink = std::sync::Arc::new(WriteAlertSink::new(Vec::new()));
+        let blocked = {
+            let sink = std::sync::Arc::clone(&sink);
+            let input = check(
+                "q-b",
+                at,
+                FetchStatus::Succeeded,
+                MappingStatus::Mapped,
+                ChangeThreshold::default(),
+            );
+            tokio::spawn(async move { runner.review_candidate(&input, sink.as_ref()).await })
+        };
+        wait_until_blocked(store.pool(), WAITING_ON_ADVISORY_LOCK, pid, holder_pid).await;
+        assert!(!blocked.is_finished());
+        let new_key = "pricing.candidate:5:qiniu:11:gpt-4o-mini:7003";
+        let ids = candidate_lock_ids(&store, legacy_key, new_key).await?;
+        let expected = [(holder_pid, ids[0], 1), (holder_pid, ids[1], 0)];
+        for (backend, id, want) in expected
+            .into_iter()
+            .chain([(pid, ids[0], 0), (pid, ids[1], 0)])
+        {
+            let owners: i64 = sqlx::query_scalar(HELD_BY_BACKEND)
+                .bind(vec![id])
+                .bind(backend)
+                .fetch_one(store.pool())
+                .await?;
+            assert_eq!(owners, want, "backend {backend} holding lock {id}");
+        }
+        pv_ok(crate::store::insert_selling_on(&mut *hold, &cand).await)?;
+        hold.commit().await?;
+        assert_eq!(blocked.await??, ReviewOutcome::Promoted(cand.clone()));
+        assert_eq!(count(store.pool(), "pending_confirmations").await, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_legacy_locker_waits_for_a_holder_of_the_candidate_locks() -> TestResult {
+    run_pg(async {
+        let at = 7_004;
+        let (store, _, cand) = seed_price_drop_at(at).await?;
+        let (waiter, pid) = single_connection_store(current_schema(&store).await?).await?;
+        let key = "5:qiniu:11:gpt-4o-mini:7004";
+        let mut hold = store.pool().begin().await?;
+        let (ch, m) = (&cand.channel, &cand.model);
+        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, UnixMillis(at)).await)?;
+        let holder_pid = backend_pid(&mut hold).await?;
+        let legacy = tokio::spawn(async move {
+            let mut tx = waiter.pool().begin().await?;
+            sqlx::query(LEGACY_LOCK_SQL)
+                .bind(key)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await
+        });
+        wait_until_blocked(store.pool(), WAITING_ON_ADVISORY_LOCK, pid, holder_pid).await;
+        assert!(!legacy.is_finished());
+        hold.commit().await?;
+        legacy.await??;
+        Ok(())
+    })
+}
+
+#[test]
+fn candidate_lock_takes_the_ef0ef9a_legacy_key_and_the_namespaced_key() -> TestResult {
+    run_pg(async {
+        let at = 7_005;
+        let (store, _, cand) = seed_price_drop_at(at).await?;
+        let (ch, m) = (&cand.channel, &cand.model);
+        let mut hold = store.pool().begin().await?;
+        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, UnixMillis(at)).await)?;
+        let mut taken: Vec<i64> = sqlx::query_scalar(concat!(
+            "SELECT ((classid::bigint << 32) | objid::bigint) FROM pg_catalog.pg_locks ",
+            "WHERE pid = pg_catalog.pg_backend_pid() AND locktype = 'advisory' AND granted",
+        ))
+        .fetch_all(&mut *hold)
+        .await?;
+        taken.sort_unstable();
+        let mut want = candidate_lock_ids(
+            &store,
+            "5:qiniu:11:gpt-4o-mini:7005",
+            "pricing.candidate:5:qiniu:11:gpt-4o-mini:7005",
+        )
+        .await?;
+        want.sort_unstable();
+        assert_eq!(taken, want);
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_sees_a_committed_promotion_even_when_the_default_isolation_is_higher(
+) -> TestResult {
+    run_pg(async {
+        let at = 7_010;
+        let (store, _, cand) = seed_price_drop_at(at).await?;
+        let (runner, pid) = single_connection_store(current_schema(&store).await?).await?;
+        sqlx::query("SET default_transaction_isolation = 'repeatable read'")
+            .execute(runner.pool())
+            .await?;
+        let (ch, m) = (&cand.channel, &cand.model);
+        let mut hold = store.pool().begin().await?;
+        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, UnixMillis(at)).await)?;
+        let holder_pid = backend_pid(&mut hold).await?;
+        let blocked = {
+            let input = check(
+                "q-b",
+                at,
+                FetchStatus::Succeeded,
+                MappingStatus::Mapped,
+                ChangeThreshold::default(),
+            );
+            tokio::spawn(async move {
+                let sink = WriteAlertSink::new(Vec::new());
+                runner.review_candidate(&input, &sink).await
+            })
+        };
+        wait_until_blocked(store.pool(), WAITING_ON_ADVISORY_LOCK, pid, holder_pid).await;
+        pv_ok(crate::store::insert_selling_on(&mut *hold, &cand).await)?;
+        hold.commit().await?;
+        assert_eq!(blocked.await??, ReviewOutcome::Promoted(cand.clone()));
+        assert_eq!(count(store.pool(), "pending_confirmations").await, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn candidate_lock_keys_ignore_a_text_domain_that_shadows_the_builtin_type() -> TestResult {
+    run_pg(async {
+        let at = 7_010;
+        let (store, _, cand) = seed_price_drop_at(at).await?;
+        let url = crate::testdb::database_url();
+        let (real, evil) = (
+            current_schema(&store).await?,
+            crate::testdb::create_schema(&url).await,
+        );
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DOMAIN {evil}.text AS character(1)"
+        )))
+        .execute(store.pool())
+        .await?;
+        let (runner, _) = single_connection_store(format!("{evil}, {real}, pg_catalog")).await?;
+        let mut tx = runner.pool().begin().await?;
+        let cut: i32 = sqlx::query_scalar("SELECT pg_catalog.length($1::text)")
+            .bind("abc")
+            .fetch_one(&mut *tx)
+            .await?;
+        assert_eq!(
+            cut, 1,
+            "the shadowing domain must truncate unqualified text casts"
+        );
+        let (ch, m) = (&cand.channel, &cand.model);
+        pv_ok(crate::store::lock_candidate(&mut tx, ch, m, UnixMillis(at)).await)?;
+        let pid = backend_pid(&mut tx).await?;
+        let keys = [
+            format!("{evil}:5:qiniu:11:gpt-4o-mini:{at}"),
+            format!("pricing.candidate:5:qiniu:11:gpt-4o-mini:{at}"),
+        ];
+        let mut want = Vec::new();
+        for key in keys {
+            let id: i64 = sqlx::query_scalar("SELECT hashtextextended($1, 0)")
+                .bind(key)
+                .fetch_one(store.pool())
+                .await?;
+            want.push(id);
+        }
+        for id in want {
+            let held: i64 = sqlx::query_scalar(HELD_BY_BACKEND)
+                .bind(vec![id])
+                .bind(pid)
+                .fetch_one(store.pool())
+                .await?;
+            assert_eq!(
+                held, 1,
+                "lock {id} with the shadowing domain in the search path"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_releases_the_candidate_locks_on_every_outcome() -> TestResult {
+    run_pg(async {
+        let at = 7_006;
+        let (store, _, _) = seed_price_drop_at(at).await?;
+        let ids = candidate_lock_ids(
+            &store,
+            "5:qiniu:11:gpt-4o-mini:7006",
+            "pricing.candidate:5:qiniu:11:gpt-4o-mini:7006",
+        )
+        .await?;
+        let sink = WriteAlertSink::new(Vec::new());
+        let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
+        let (strict, wide) = (ChangeThreshold::default(), ChangeThreshold::new(70)?);
+        let steps = [
+            ("q-1", strict, "queued"),
+            ("q-1", strict, "duplicate id"),
+            ("q-2", strict, "existing"),
+            ("q-3", wide, "promoted"),
+            ("q-4", strict, "recheck"),
+        ];
+        for (id, threshold, step) in steps {
+            let input = check(id, at, ok_f, mapped, threshold);
+            let outcome = store.review_candidate(&input, &sink).await;
+            assert_eq!(outcome.is_ok(), step != "duplicate id", "{step}");
+            let held: i64 = sqlx::query_scalar(HELD_BY_ANY_BACKEND)
+                .bind(ids.clone())
+                .fetch_one(store.pool())
+                .await?;
+            assert_eq!(held, 0, "locks still held after {step}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn candidate_locks_of_different_candidates_do_not_block_each_other() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
+        let mut hold = store.pool().begin().await?;
+        pv_ok(crate::store::lock_candidate(&mut hold, &ch, &m, UnixMillis(7_007)).await)?;
+        let (other_ch, other_m) = (ChannelId("direct".into()), ModelId("gpt-4o".into()));
+        let others = [
+            (&ch, &m, 7_008),
+            (&other_ch, &m, 7_007),
+            (&ch, &other_m, 7_007),
+        ];
+        for (channel, model, at) in others {
+            let mut tx = store.pool().begin().await?;
+            let locking = crate::store::lock_candidate(&mut tx, channel, model, UnixMillis(at));
+            let waited = tokio::time::timeout(std::time::Duration::from_secs(10), locking).await;
+            pv_ok(waited.expect("a different candidate must not wait for the held lock"))?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_reads_back_the_row_a_non_locking_writer_inserted_first() -> TestResult {
+    run_pg(async {
+        let (at, at_i) = (7_009_u64, 7_009_i64);
+        let (store, _, _) = seed_price_drop_at(at).await?;
+        let mut other = store.pool().begin().await?;
+        sqlx::query(concat!(
+            "INSERT INTO pending_confirmations ",
+            "(id, channel, model, candidate_at, created_at, reasons) ",
+            "VALUES ('q-other', 'qiniu', 'gpt-4o-mini', $1, $1, 'price_change:input')",
+        ))
+        .bind(at_i)
+        .execute(&mut *other)
+        .await?;
+        let holder_pid = backend_pid(&mut other).await?;
+        let (runner, pid) = single_connection_store(current_schema(&store).await?).await?;
+        let sink = std::sync::Arc::new(WriteAlertSink::new(Vec::new()));
+        let queued = {
+            let sink = std::sync::Arc::clone(&sink);
+            let input = check(
+                "q-late",
+                at,
+                FetchStatus::Succeeded,
+                MappingStatus::Mapped,
+                ChangeThreshold::default(),
+            );
+            tokio::spawn(async move { runner.review_candidate(&input, sink.as_ref()).await })
+        };
+        wait_until_blocked(store.pool(), WAITING_ON_TRANSACTION, pid, holder_pid).await;
+        assert!(!queued.is_finished());
+        other.commit().await?;
+        let got = queued.await??;
+        let ReviewOutcome::Queued(entry) = got else {
+            panic!("expected queued, got {got:?}");
+        };
+        assert_eq!(entry.id, "q-other");
+        assert_eq!(pv_ok(store.pending_confirmations().await)?, vec![entry]);
+        let sink = std::sync::Arc::try_unwrap(sink).expect("single owner");
+        assert_eq!(alert_text(sink)?, "");
         Ok(())
     })
 }
@@ -4238,22 +4655,125 @@ fn pending_conflict_recovery_reads_existing_and_preserves_errors() -> TestResult
 
         let orig = || PriceVersionError::Rejected(PriceVersionRejection::DuplicateEffectiveAt);
         let u200 = UnixMillis(200);
-        let got = store.pending_after_conflict(&ch, &m, u200, orig()).await?;
+        let got = store
+            .pending_after_conflict("q-race", &ch, &m, u200, orig())
+            .await?;
         assert_eq!(got, ReviewOutcome::Queued(existing));
         let missing = store
-            .pending_after_conflict(&ch, &m, UnixMillis(999), orig())
+            .pending_after_conflict("q-race", &ch, &m, UnixMillis(999), orig())
             .await;
         let Err(PromoteError::Store(err)) = missing else {
             panic!("expected original duplicate error, got {missing:?}");
         };
         assert_eq!(code(&err), "duplicate");
         let query_err = store
-            .pending_after_conflict(&empty_ch, &m, u200, orig())
+            .pending_after_conflict("q-race", &empty_ch, &m, u200, orig())
             .await;
         let Err(PromoteError::Store(err)) = query_err else {
             panic!("expected query error, got {query_err:?}");
         };
         assert_eq!(code(&err), "empty");
+        let same_id = store
+            .pending_after_conflict("q-sql", &ch, &m, u200, orig())
+            .await;
+        let Err(PromoteError::Store(err)) = same_id else {
+            panic!("expected duplicate id, got {same_id:?}");
+        };
+        assert_eq!(code(&err), "id");
+        Ok(())
+    })
+}
+
+#[test]
+fn pending_conflict_read_back_prefers_the_id_hit_over_the_candidate_row() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let pool = store.pool();
+        sqlx::query(concat!(
+            "INSERT INTO pending_confirmations ",
+            "(id, channel, model, candidate_at, created_at, reasons) ",
+            "VALUES ('q-sql', 'qiniu', 'gpt-4o-mini', 200, 100, 'price_change:input')",
+        ))
+        .execute(pool)
+        .await?;
+        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
+        let (u200, orig) = (UnixMillis(200), || {
+            PriceVersionError::Rejected(PriceVersionRejection::DuplicateEffectiveAt)
+        });
+        let mut late = pool.begin().await?;
+        sqlx::query(concat!(
+            "INSERT INTO pending_confirmations ",
+            "(id, channel, model, candidate_at, created_at, reasons) ",
+            "VALUES ('q-id', 'qiniu', 'gpt-4o-mini', 300, 200, 'price_change:input')",
+        ))
+        .execute(&mut *late)
+        .await?;
+        let before = store
+            .pending_after_conflict("q-id", &ch, &m, u200, orig())
+            .await?;
+        assert!(matches!(before, ReviewOutcome::Queued(ref found) if found.id == "q-sql"));
+        late.commit().await?;
+        let after = store
+            .pending_after_conflict("q-id", &ch, &m, u200, orig())
+            .await;
+        let Err(PromoteError::Store(err)) = after else {
+            panic!("expected duplicate id, got {after:?}");
+        };
+        assert_eq!(code(&err), "id");
+        Ok(())
+    })
+}
+
+fn pending_entry(id: &str, cand: &SellingPriceVersion, at: u64) -> PendingConfirmation {
+    PendingConfirmation {
+        id: id.into(),
+        channel: cand.channel.clone(),
+        model: cand.model.clone(),
+        candidate_at: Some(UnixMillis(at)),
+        created_at: UnixMillis(900),
+        reasons: vec!["price_change:input".into()],
+    }
+}
+
+#[test]
+fn enqueue_checks_pending_rows_before_the_live_price() -> TestResult {
+    run_pg(async {
+        let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
+        let (strict, wide) = (ChangeThreshold::default(), ChangeThreshold::new(70)?);
+        let sink = WriteAlertSink::new(Vec::new());
+        let (store, _, cand) = seed_price_drop_at(7_007).await?;
+        let first = store
+            .review_candidate(&check("q-1", 7_007, ok_f, mapped, strict), &sink)
+            .await?;
+        let ReviewOutcome::Queued(pending) = first else {
+            panic!("expected queued, got {first:?}");
+        };
+        let second = store
+            .review_candidate(&check("q-2", 7_007, ok_f, mapped, wide), &sink)
+            .await?;
+        assert_eq!(second, ReviewOutcome::Promoted(cand.clone()));
+        let late = store
+            .enqueue_candidate(&pending_entry("q-3", &cand, 7_007), UnixMillis(7_007))
+            .await;
+        assert!(
+            matches!(late, Ok(crate::store::CandidateEnqueue::Existing(ref e)) if *e == pending)
+        );
+        let same_id = store
+            .enqueue_candidate(&pending_entry("q-1", &cand, 7_007), UnixMillis(7_007))
+            .await;
+        assert!(matches!(
+            same_id,
+            Err(PriceVersionError::Storage(StoreError::DuplicateId))
+        ));
+        let (other, _, live) = seed_price_drop_at(7_008).await?;
+        let done = other
+            .review_candidate(&check("q-4", 7_008, ok_f, mapped, wide), &sink)
+            .await?;
+        assert_eq!(done, ReviewOutcome::Promoted(live.clone()));
+        let none = other
+            .enqueue_candidate(&pending_entry("q-5", &live, 7_008), UnixMillis(7_008))
+            .await;
+        assert!(matches!(none, Ok(crate::store::CandidateEnqueue::Promoted(ref v)) if *v == live));
         Ok(())
     })
 }
