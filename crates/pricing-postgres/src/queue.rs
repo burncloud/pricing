@@ -157,7 +157,7 @@ impl PostgresPriceVersions {
     /// 2. ID 和候选键都未命中，才查生效价：当前生效行与该候选逐字段相等时返回该生效行 [`ReviewOutcome::Promoted`]，不入队、不告警；
     /// 3. 前两步都未命中，才插入待确认记录并告警。
     ///
-    /// 所以该候选已有待确认记录时，即使它此时已被转为生效价，被拦截判定之后进入入队分支的调用仍返回 [`ReviewOutcome::Queued`]（原待确认记录），不会返回 [`ReviewOutcome::Promoted`]；ID 命中时返回 `StoreError::DuplicateId` 而不是 `Queued`，该 ID 属于另一个候选的待确认记录、或该候选此时已转为生效价，也一样。数据库部分唯一索引 `pending_confirmations_candidate_key`（`WHERE candidate_at IS NOT NULL`）是最后一道防线：不取锁的写入者在检查之后、插入之前抢先写入同一候选键导致唯一索引冲突时，用同一条语句、同一快照读回，规则同第 1 步（ID 命中返回 `DuplicateId`，仅候选键命中返回 `Queued(已有记录)`），读不到才保留原冲突错误。
+    /// 所以该候选已有待确认记录时，即使它此时已被转为生效价，被拦截判定之后进入入队分支的调用仍返回 [`ReviewOutcome::Queued`]（原待确认记录），不会返回 [`ReviewOutcome::Promoted`]；ID 命中时返回 `StoreError::DuplicateId` 而不是 `Queued`，该 ID 属于另一个候选的待确认记录、或该候选此时已转为生效价，也一样。数据库部分唯一索引 `pending_confirmations_candidate_key`（`WHERE candidate_at IS NOT NULL`）是最后一道防线：不取锁的写入者在检查之后、插入之前抢先写入同一候选键导致唯一索引冲突时，经内部 `pending_after_conflict` 调用 `pending_for_check` 用同一条语句、同一快照回读，规则同第 1 步（ID 命中返回 `StoreError::DuplicateId`，仅候选键命中返回 [`ReviewOutcome::Queued`] 已有记录）；回读返回 `Ok(None)`（未命中任何行）时保留原冲突错误，回读返回 `Err` 时返回该回读错误，两种情况（以及命中已有记录或重复 ID 时）均不告警。
     ///
     /// 其他幂等规则：
     /// - 已有待确认记录的候选若换了阈值等条件重新检查并通过，会在同一个数据库事务内写入生效售价并向只插入审计表 `pending_auto_promotions` 写入一条审计记录（记录原待确认记录 ID、生效价版本 ID、本次 `check.id` 与复查时刻 `check.at`，按 `(channel, model, candidate_at)` 唯一），原待确认记录保留；写审计失败（例如 `check.id` 为空或含 `NUL`）时整个事务回滚，生效价也不会写入；没有待审记录的候选一次通过时不写审计；

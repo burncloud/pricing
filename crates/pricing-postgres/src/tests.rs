@@ -2164,15 +2164,25 @@ async fn seed_price_drop() -> Result<Seed, Box<dyn std::error::Error>> {
 
 async fn seed_price_drop_at(at: u64) -> Result<Seed, Box<dyn std::error::Error>> {
     let store = fresh_store().await?;
+    let (old, cand) = seed_price_drop_for(&store, "qiniu", at).await?;
+    Ok((store, old, cand))
+}
+
+async fn seed_price_drop_for(
+    store: &PostgresPriceVersions,
+    ch: &str,
+    at: u64,
+) -> Result<(SellingPriceVersion, SellingPriceVersion), Box<dyn std::error::Error>> {
     let p0 = prices(Currency::Usd, 1_000_000_000, 200_000_000, 4_000_000_000);
     let p1 = prices(Currency::Usd, 400_000_000, 80_000_000, 1_600_000_000);
     pv_ok(store.insert_official(official("o-100", 100, p0)).await)?;
     pv_ok(store.insert_official(official("o-150", 150, p1)).await)?;
-    let old = selling("s-100", 100, p0);
+    let mut old = selling("s-100", 100, p0);
+    old.channel = ChannelId(ch.into());
     pv_ok(store.insert_selling(old.clone()).await)?;
     let cand_id = format!("c-{at}");
-    let cand = propose_at(&store, "qiniu", ratio(1, 1), at, &cand_id).await?;
-    Ok((store, old, cand))
+    let cand = propose_at(store, ch, ratio(1, 1), at, &cand_id).await?;
+    Ok((old, cand))
 }
 
 fn assert_no_cand<T: std::fmt::Debug>(res: Result<T, PromoteError>) {
@@ -4104,14 +4114,6 @@ const HELD_BY_BACKEND: &str = concat!(
     "AND ((l.classid::bigint << 32) | l.objid::bigint) = ANY($1)",
 );
 
-const HELD_BY_ANY_BACKEND: &str = concat!(
-    "SELECT COUNT(*)::bigint FROM pg_catalog.pg_locks l ",
-    "WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 ",
-    "AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d ",
-    "WHERE d.datname = pg_catalog.current_database()) ",
-    "AND ((l.classid::bigint << 32) | l.objid::bigint) = ANY($1)",
-);
-
 async fn wait_until_blocked(pool: &sqlx::PgPool, sql: &'static str, waiter: i32, holder: i32) {
     let polling = async {
         loop {
@@ -4462,17 +4464,33 @@ fn candidate_lock_keys_ignore_a_text_domain_that_shadows_the_builtin_type() -> T
     })
 }
 
+async fn lock_ids_for(
+    store: &PostgresPriceVersions,
+    ch: &str,
+    at: u64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let legacy = format!("{}:{ch}:11:gpt-4o-mini:{at}", ch.len());
+    let new = format!("pricing.candidate:{legacy}");
+    candidate_lock_ids(store, &legacy, &new).await
+}
+
+async fn held_by_backend(pool: &sqlx::PgPool, ids: &[i64], pid: i32) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(HELD_BY_BACKEND)
+        .bind(ids)
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+}
+
 #[test]
 fn review_candidate_releases_the_candidate_locks_on_every_outcome() -> TestResult {
     run_pg(async {
         let at = 7_006;
-        let (store, _, _) = seed_price_drop_at(at).await?;
-        let ids = candidate_lock_ids(
-            &store,
-            "5:qiniu:11:gpt-4o-mini:7006",
-            "pricing.candidate:5:qiniu:11:gpt-4o-mini:7006",
-        )
-        .await?;
+        let store = fresh_store().await?;
+        let (runner, pid) = single_connection_store(current_schema(&store).await?).await?;
+        let ch = format!("qiniu-{pid}");
+        let (_, cand) = seed_price_drop_for(&store, &ch, at).await?;
+        let ids = lock_ids_for(&store, &ch, at).await?;
         let sink = WriteAlertSink::new(Vec::new());
         let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
         let (strict, wide) = (ChangeThreshold::default(), ChangeThreshold::new(70)?);
@@ -4484,15 +4502,72 @@ fn review_candidate_releases_the_candidate_locks_on_every_outcome() -> TestResul
             ("q-4", strict, "recheck"),
         ];
         for (id, threshold, step) in steps {
-            let input = check(id, at, ok_f, mapped, threshold);
-            let outcome = store.review_candidate(&input, &sink).await;
+            let mut input = check(id, at, ok_f, mapped, threshold);
+            input.channel = cand.channel.clone();
+            let outcome = runner.review_candidate(&input, &sink).await;
             assert_eq!(outcome.is_ok(), step != "duplicate id", "{step}");
-            let held: i64 = sqlx::query_scalar(HELD_BY_ANY_BACKEND)
-                .bind(ids.clone())
-                .fetch_one(store.pool())
-                .await?;
-            assert_eq!(held, 0, "locks still held after {step}");
+            let held = held_by_backend(store.pool(), &ids, pid).await?;
+            assert_eq!(held, 0, "locks still held by runner after {step}");
         }
+        let mut conn = runner.pool().acquire().await?;
+        assert_eq!(backend_pid(&mut conn).await?, pid);
+        drop(conn);
+        let mut other = store.pool().begin().await?;
+        let (ch_id, m_id) = (&cand.channel, &cand.model);
+        let locking = crate::store::lock_candidate(&mut other, ch_id, m_id, UnixMillis(at));
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(10), locking).await;
+        pv_ok(waited.expect("other backend lock timed out"))?;
+        let other_pid = backend_pid(&mut other).await?;
+        assert_ne!(other_pid, pid);
+        let other_held = held_by_backend(store.pool(), &ids, other_pid).await?;
+        assert_eq!(
+            other_held, 2,
+            "expected both candidate locks on other backend"
+        );
+        let runner_held = held_by_backend(store.pool(), &ids, pid).await?;
+        assert_eq!(
+            runner_held, 0,
+            "other backend lock must not look like a leak"
+        );
+        other.rollback().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_recheck_returns_promoted_when_live_row_exists_before_enqueue() -> TestResult {
+    run_pg(async {
+        let at = 7_011;
+        let store = fresh_store().await?;
+        let (runner, pid) = single_connection_store(current_schema(&store).await?).await?;
+        let ch = format!("qiniu-{pid}");
+        let mut cand = selling("c-zero", at, prices(Currency::Usd, 0, 0, 100));
+        cand.channel = ChannelId(ch.clone());
+        pv_ok(store.insert_candidate(cand.clone()).await)?;
+        pv_ok(store.insert_selling(cand.clone()).await)?;
+        let strict = ChangeThreshold::default();
+        let verdict = runner
+            .evaluate_candidate(&cand.channel, &cand.model, UnixMillis(at), strict)
+            .await?;
+        assert!(matches!(
+            verdict,
+            crate::promote::CandidateDecision::Blocked(_)
+        ));
+        let ids = lock_ids_for(&store, &ch, at).await?;
+        let sink = WriteAlertSink::new(Vec::new());
+        let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
+        let mut input = check("q-recheck-promoted", at, ok_f, mapped, strict);
+        input.channel = cand.channel.clone();
+        let got = runner.review_candidate(&input, &sink).await?;
+        assert_eq!(got, ReviewOutcome::Promoted(cand));
+        assert_eq!(count(store.pool(), "pending_confirmations").await, 0);
+        assert_eq!(count(store.pool(), "pending_auto_promotions").await, 0);
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 1);
+        assert_eq!(alert_text(sink)?, "");
+        let held = held_by_backend(store.pool(), &ids, pid).await?;
+        assert_eq!(held, 0, "locks still held after enqueue promoted");
+        let mut conn = runner.pool().acquire().await?;
+        assert_eq!(backend_pid(&mut conn).await?, pid);
         Ok(())
     })
 }
