@@ -155,7 +155,7 @@ impl PostgresPriceVersions {
     /// 幂等与去重：
     /// - 带候选时刻的入队在一个数据库事务内先取 `(channel, model, candidate_at)` 的事务级咨询锁（`pg_advisory_xact_lock`），再按该键去重；数据库部分唯一索引 `pending_confirmations_candidate_key`（`WHERE candidate_at IS NOT NULL`）仍是最后一道防线：不取锁的写入者抢先写入同一候选键导致唯一索引冲突时，按该键读回已有记录：读到的记录 ID 与 `check.id` 相同返回 `StoreError::DuplicateId`，不同返回该已有记录 [`ReviewOutcome::Queued`]，读不到才保留原冲突错误。锁内先查到已有记录且 `id != check.id` 时，直接返回该已有记录 [`ReviewOutcome::Queued`]，不写新记录、不重复调用 `sink.alert`；若 `check.id` 已被占用，仍优先返回 `StoreError::DuplicateId`；
     /// - 同一候选的入队与自动生效在同一把锁下串行：入队拿到锁后若发现该候选已被并发调用转为生效价（当前生效行与该候选逐字段相等），返回 [`ReviewOutcome::Promoted`]，不入队、不告警，因此「通过阈值」与「被拦截阈值」两个调用并发检查同一候选，不会留下「待确认记录加已写入的生效价」却缺审计行的结果；
-    /// - 候选键咨询锁的锁键只由固定命名空间 `pricing.candidate` 和带长度前缀的渠道、模型、候选时刻组成，不依赖 `search_path`、`current_schema()` 或任何表的解析结果，所以同一个库里不同连接池、不同搜索路径取到的是同一把锁；不同 schema 里恰好同键只会多串行一次，不影响正确性。锁键格式在 pricing#55 与其后续修正之间变过（#55 含 `current_schema()`）；pricing 尚未部署，不做新旧锁键的过渡，锁键格式不同的构建（pricing#55 及其之后的各版本）不要同时连同一个库运行，否则两边取到不同的锁，串行失效；
+    /// - 候选键咨询锁分两把，所有加锁路径（带候选时刻的入队、自动生效）都先取旧锁、再取新锁，顺序固定所以不会死锁：旧锁的键与 pricing#55（ef0ef9a）完全相同（`current_schema()` 加带长度前缀的渠道、模型、候选时刻），使仍在运行 #55 构建的实例与新构建互相串行；新锁的键只由固定命名空间 `pricing.candidate` 和同样的带长度前缀的渠道、模型、候选时刻组成，不依赖 `search_path`、`current_schema()` 或任何表的解析结果，所以不同连接池、不同搜索路径也取到同一把锁；不同 schema 里恰好同键只会多串行一次，不影响正确性。加锁语句的函数名全部带 `pg_catalog.` 限定。两条路径的事务都先 `SET TRANSACTION ISOLATION LEVEL READ COMMITTED`，所以即使连接默认是更高的隔离级别，取到锁之后的每条语句也能看到上一个持锁者已提交的写入。旧锁只为兼容 #55 构建而保留，确认不会再有 #55 时代的构建运行之后，可以在后续版本里去掉旧锁（暂缓项，未登记任务号）；在那之前，没有取旧锁的构建（#55 之前的版本没有任何候选键锁）不要与本版本同时连同一个库运行；
     /// - 已有待确认记录的候选若换了阈值等条件重新检查并通过，会在同一个数据库事务内写入生效售价并向只插入审计表 `pending_auto_promotions` 写入一条审计记录（记录原待确认记录 ID、生效价版本 ID、本次 `check.id` 与复查时刻 `check.at`，按 `(channel, model, candidate_at)` 唯一），原待确认记录保留；写审计失败（例如 `check.id` 为空或含 `NUL`）时整个事务回滚，生效价也不会写入；没有待审记录的候选一次通过时不写审计；
     /// - 生效价与自动生效审计在同一个数据库事务内写入，要么都提交要么都回滚；该事务与带候选时刻的入队使用同一把候选键咨询锁，所以并发的入队与自动生效不会交错。已转生效的同一候选再次复查命中幂等分支返回 [`ReviewOutcome::Promoted`] 时不补写审计；这同时保证若候选先经 [`Self::confirm_candidate`] 以 `effective_at == candidate_at` 人工确认后再被调用 `review_candidate`，不会把人工确认误写入自动生效审计表 `pending_auto_promotions`（审计表只记录自动生效路径）；
     /// - `candidate_at` 为 `None` 的入队（抓取失败、映射失败、缺价）不受唯一索引约束、不去重，也不视为待审候选（同一 `(channel, model)` 后续候选一次通过时不写审计）；
@@ -300,7 +300,7 @@ impl PostgresPriceVersions {
         original: PriceVersionError<StoreError>,
     ) -> Result<ReviewOutcome, PromoteError> {
         match self
-            .pending_by_candidate(channel, model, candidate_at)
+            .pending_for_check(id, channel, model, candidate_at)
             .await
         {
             Ok(Some(existing)) if existing.id == id => Err(PromoteError::Store(
