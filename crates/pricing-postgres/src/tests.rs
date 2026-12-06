@@ -4287,6 +4287,17 @@ fn review_candidate_waits_for_a_locker_that_only_takes_the_legacy_candidate_lock
         };
         wait_until_blocked(store.pool(), WAITING_ON_ADVISORY_LOCK, pid, holder_pid).await;
         assert!(!blocked.is_finished());
+        let ids = candidate_lock_ids(&store, &cand).await?;
+        for (id, want) in [(ids[0], 1), (ids[1], 0)] {
+            let owners: i64 = sqlx::query_scalar(HELD_CANDIDATE_LOCKS)
+                .bind(vec![id])
+                .fetch_one(store.pool())
+                .await?;
+            assert_eq!(
+                owners, want,
+                "lock {id} while the legacy lock is the only one held"
+            );
+        }
         pv_ok(crate::store::insert_selling_on(&mut *hold, &cand).await)?;
         hold.commit().await?;
         assert_eq!(blocked.await??, ReviewOutcome::Promoted(cand.clone()));
@@ -4603,7 +4614,13 @@ fn pending_conflict_read_back_prefers_the_id_hit_over_the_candidate_row() -> Tes
     run_pg(async {
         let store = fresh_store().await?;
         let pool = store.pool();
-        insert_raw_pending(pool, "q-sql", "qiniu", "gpt-4o-mini", Some(200)).await?;
+        sqlx::query(concat!(
+            "INSERT INTO pending_confirmations ",
+            "(id, channel, model, candidate_at, created_at, reasons) ",
+            "VALUES ('q-sql', 'qiniu', 'gpt-4o-mini', 200, 100, 'price_change:input')",
+        ))
+        .execute(pool)
+        .await?;
         let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
         let (u200, orig) = (UnixMillis(200), || {
             PriceVersionError::Rejected(PriceVersionRejection::DuplicateEffectiveAt)
