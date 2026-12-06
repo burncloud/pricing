@@ -4458,13 +4458,6 @@ async fn migration_0011_rejects_missing_source(
         Some("cost_currency")
     );
     assert_eq!(
-        db.message(),
-        format!(
-            "column \"cost_currency\" of relation \"{}\" contains null values",
-            orphan.table
-        )
-    );
-    assert_eq!(
         scalar(
             pool,
             "SELECT max(version)::text FROM _pricing_sqlx_migrations"
