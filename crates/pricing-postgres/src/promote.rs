@@ -75,7 +75,7 @@ impl PostgresPriceVersions {
         Ok(CandidateDecision::Pass(candidate))
     }
 
-    /// 检查 `at` 时刻的候选售价并决定是否转为生效售价。通过则写入 `selling_price_versions` 返回 [`PromoteOutcome::Promoted`]；拦截则不写入、旧价不变并返回 [`PromoteOutcome::Blocked`]。与 [`Self::confirm_candidate`] 不同，本方法按 `threshold` 与旧价（首次上架为 `None`）对比。
+    /// 检查 `at` 时刻的候选售价并决定是否转为生效售价。通过则写入 `selling_price_versions` 返回 [`PromoteOutcome::Promoted`]；拦截则不写入、旧价不变并返回 [`PromoteOutcome::Blocked`]。与 [`Self::confirm_candidate`] 不同，本方法按 `threshold` 与旧价（首次上架为 `None`）对比。本方法不写自动生效审计；已有待确认记录的候选要自动生效并留审计，应走 [`Self::review_candidate`]。
     ///
     /// # Errors
     ///

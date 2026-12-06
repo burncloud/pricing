@@ -4068,6 +4068,118 @@ fn review_candidate_concurrent_blocks_deduplicate_to_one_row_and_alert() -> Test
     })
 }
 
+async fn assert_waits_for_lock<T>(handle: &mut tokio::task::JoinHandle<T>) {
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(300), handle).await;
+    assert!(waited.is_err(), "the call must wait for the candidate lock");
+}
+
+#[test]
+fn review_candidate_queue_waits_for_the_candidate_lock_then_sees_the_promotion() -> TestResult {
+    run_pg(async {
+        let (store, _, cand) = seed_price_drop().await?;
+        let (ch, m, u200) = (&cand.channel, &cand.model, UnixMillis(200));
+        let mut hold = store.pool().begin().await?;
+        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, u200).await)?;
+        let sink = std::sync::Arc::new(WriteAlertSink::new(Vec::new()));
+        let mut blocked = {
+            let (store, sink) = (store.clone(), std::sync::Arc::clone(&sink));
+            let input = check(
+                "q-b",
+                200,
+                FetchStatus::Succeeded,
+                MappingStatus::Mapped,
+                ChangeThreshold::default(),
+            );
+            tokio::spawn(async move { store.review_candidate(&input, sink.as_ref()).await })
+        };
+        assert_waits_for_lock(&mut blocked).await;
+        pv_ok(crate::store::insert_selling_on(&mut *hold, &cand).await)?;
+        hold.commit().await?;
+        assert_eq!(blocked.await??, ReviewOutcome::Promoted(cand.clone()));
+        assert_eq!(count(store.pool(), "pending_confirmations").await, 0);
+        assert_eq!(count(store.pool(), "pending_auto_promotions").await, 0);
+        assert_eq!(count(store.pool(), "selling_price_versions").await, 2);
+        let sink = std::sync::Arc::try_unwrap(sink).expect("single owner");
+        assert_eq!(alert_text(sink)?, "");
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_pass_waits_for_the_candidate_lock_and_audits_the_new_pending() -> TestResult {
+    run_pg(async {
+        let (store, old, cand) = seed_price_drop().await?;
+        let (ch, m, u200) = (&cand.channel, &cand.model, UnixMillis(200));
+        let mut hold = store.pool().begin().await?;
+        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, u200).await)?;
+        let mut passing = {
+            let store = store.clone();
+            let input = check(
+                "q-a",
+                200,
+                FetchStatus::Succeeded,
+                MappingStatus::Mapped,
+                ChangeThreshold::new(70)?,
+            );
+            tokio::spawn(async move {
+                let sink = WriteAlertSink::new(Vec::new());
+                store.review_candidate(&input, &sink).await
+            })
+        };
+        assert_waits_for_lock(&mut passing).await;
+        assert_eq!(selling_row(&store, ch, m, 200).await, old);
+        insert_raw_pending(store.pool(), "q-p", "qiniu", "gpt-4o-mini", Some(200)).await?;
+        hold.commit().await?;
+        assert_eq!(passing.await??, ReviewOutcome::Promoted(cand.clone()));
+        assert_eq!(selling_row(&store, ch, m, 200).await, cand);
+        let want = vec![(
+            "q-p".to_owned(),
+            "qiniu".to_owned(),
+            "gpt-4o-mini".to_owned(),
+            200,
+            "c-200".to_owned(),
+            "q-a".to_owned(),
+            200,
+        )];
+        assert_eq!(audit_rows(store.pool()).await?, want);
+        Ok(())
+    })
+}
+
+#[test]
+fn review_candidate_queues_a_blocked_candidate_when_another_row_is_live_at_its_time() -> TestResult
+{
+    run_pg(async {
+        let (store, old, cand) = seed_price_drop().await?;
+        let manual = SellingPriceVersion {
+            id: SellingPriceVersionId("s-200".into()),
+            effective_at: UnixMillis(200),
+            ..old
+        };
+        pv_ok(store.insert_selling(manual.clone()).await)?;
+        let sink = WriteAlertSink::new(Vec::new());
+        let input = check(
+            "q-1",
+            200,
+            FetchStatus::Succeeded,
+            MappingStatus::Mapped,
+            ChangeThreshold::default(),
+        );
+        let got = store.review_candidate(&input, &sink).await?;
+        let ReviewOutcome::Queued(entry) = got else {
+            panic!("expected queued, got {got:?}");
+        };
+        assert_eq!(entry.candidate_at, Some(UnixMillis(200)));
+        assert_eq!(pv_ok(store.pending_confirmations().await)?, vec![entry]);
+        assert_eq!(
+            selling_row(&store, &cand.channel, &cand.model, 200).await,
+            manual
+        );
+        assert_eq!(alert_text(sink)?.lines().count(), 1);
+        Ok(())
+    })
+}
+
 #[test]
 fn pending_conflict_recovery_reads_existing_and_preserves_errors() -> TestResult {
     run_pg(async {
