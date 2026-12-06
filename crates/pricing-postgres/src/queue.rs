@@ -59,8 +59,8 @@ impl CandidateCheck {
 
 /// 一次候选检查的结果。
 ///
-/// - `Promoted`：通过 pricing-guard 全部规则，已写入生效售价；或复用已有记录：该候选此前已转为生效价（当前生效行与候选逐字段相等），返回该已有生效行，不重复写入、不补写审计。被拦截后进入入队分支时，只有没有待确认记录命中才会返回这一路径。
-/// - `Queued`：被拦截，没有写入生效售价（沿用旧价）。新写入待确认队列并写出告警；或复用已有记录：同一候选键已有 ID 不同的待确认记录，返回该已有记录，不写新记录、不告警，即使该候选此时已转为生效价。
+/// - `Promoted`：通过 pricing-guard 全部规则，本次已写入生效售价；或该候选此前已转为生效价（当前生效行与候选逐字段相等），返回该已有生效行，不重复写入、不补写审计（判定被拦截进入带候选时刻的入队分支时，只有没有待确认记录命中才会返回这一路径，且不入队、不告警）。
+/// - `Queued`：被拦截，本次调用没有写入新的生效售价。分两种情形：新写入待确认队列并写出告警（含 `candidate_at = None` 的情形，当前生效售价不变）；或复用已有记录，即同一候选键已有 ID 不同的待确认记录，返回该已有记录，不写新记录、不告警——即使该候选此时已转为生效价（此时生效价已是该候选，而非沿用旧价）。
 #[allow(missing_docs, reason = "变体说明写在枚举文档里")]
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +69,7 @@ pub enum ReviewOutcome {
     Queued(PendingConfirmation),
 }
 
-/// 告警出口：每条入队记录对应一次 `alert` 调用。实现要自己处理写失败，不能影响入队结果。
+/// 告警出口：每条新写入待确认队列的记录对应一次 `alert` 调用。实现要自己处理写失败，不能影响入队结果。
 pub trait AlertSink: Send + Sync {
     /// 接收一条已写入待确认队列的记录并输出告警。
     fn alert(&self, entry: &PendingConfirmation);
@@ -143,14 +143,14 @@ impl<W: Write + Send> AlertSink for WriteAlertSink<W> {
 }
 
 impl PostgresPriceVersions {
-    /// 检查并处理一个候选售价：通过则自动转生效；被拦截则不写生效价、沿用旧价，写入待确认队列并写告警。
+    /// 检查并处理一个候选售价：通过则自动转生效（或该候选此前已转生效时幂等返回已有生效行）；被拦截（含抓取/映射失败或无精确候选）时本次不写生效价，进入待确认处理——按下面情形与去重、幂等规则，可能新写入待确认队列并告警、返回已有待确认记录（不写新记录、不告警）、返回已有生效行（仅带候选时刻且无待确认记录命中时，不入队、不告警），或返回错误（不告警）。
     ///
-    /// 三类入队情形：
-    /// 1. `check.fetch == FetchStatus::Failed` 或 `check.mapping == MappingStatus::Failed`：不查候选、不转生效，直接以 `candidate_at = None` 入队并告警；
-    /// 2. 经 [`Self::promote_candidate`] 判定被拦截：以 `candidate_at = Some(check.at)` 与全部拦截原因编码入队并告警，旧价保持不变；
-    /// 3. `check.at` 时刻没有精确匹配的候选（例如查不到官网价而未生成候选）：以 `candidate_at = None` 与 `missing_price` 入队并告警。
+    /// 三类进入入队分支的情形：
+    /// 1. `check.fetch == FetchStatus::Failed` 或 `check.mapping == MappingStatus::Failed`：不查候选、不转生效，直接以 `candidate_at = None` 尝试写入待确认队列（写入成功时告警并返回 [`ReviewOutcome::Queued`]，失败时返回错误且不告警）；
+    /// 2. 经内部 `evaluate_candidate`（与 [`Self::promote_candidate`] 共用 `pricing_guard::evaluate` 判定逻辑，但本步不写入生效价）判定被拦截：本次不写生效价，携带 `candidate_at = Some(check.at)` 与全部拦截原因编码进入带候选时刻的入队分支；并非必然新入队或告警，按下面「幂等与去重」的顺序，可能返回 `StoreError::DuplicateId`（不告警）、返回已有待确认记录 [`ReviewOutcome::Queued`]（不写新记录、不告警，即使该候选已转生效）、返回已有生效行 [`ReviewOutcome::Promoted`]（不入队、不告警），或新写入待确认记录并在写入成功后告警；
+    /// 3. `check.at` 时刻没有精确匹配的候选（例如查不到官网价而未生成候选）：以 `candidate_at = None` 与 `missing_price` 尝试写入待确认队列（写入成功时告警并返回 [`ReviewOutcome::Queued`]，失败时返回错误且不告警）。
     ///
-    /// 告警只在待确认记录成功写入数据库之后才调用 `sink.alert`；入队失败时返回错误且不写告警。
+    /// 告警只在待确认记录成功写入数据库之后才调用 `sink.alert`；复用已有记录、命中已有生效行或入队失败时均不写告警。
     ///
     /// 幂等与去重（带候选时刻的入队，在一个数据库事务内先取候选键咨询锁，再按下面的顺序检查）：
     /// 1. 先查待确认记录，一条语句，条件是 `id = $1 OR (channel, model, candidate_at 匹配)`，排序是 `ORDER BY (id = $1) DESC, created_at, id LIMIT 1`：ID 命中的行优先，命中的是另一个候选的行时也优先。ID 命中返回 `StoreError::DuplicateId`；只有候选键命中（ID 不同）返回该已有记录 [`ReviewOutcome::Queued`]，不写新记录、不重复调用 `sink.alert`；
