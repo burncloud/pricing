@@ -4520,9 +4520,15 @@ fn review_candidate_releases_the_candidate_locks_on_every_outcome() -> TestResul
         let other_pid = backend_pid(&mut other).await?;
         assert_ne!(other_pid, pid);
         let other_held = held_by_backend(store.pool(), &ids, other_pid).await?;
-        assert_eq!(other_held, 2, "expected both candidate locks on other backend");
+        assert_eq!(
+            other_held, 2,
+            "expected both candidate locks on other backend"
+        );
         let runner_held = held_by_backend(store.pool(), &ids, pid).await?;
-        assert_eq!(runner_held, 0, "other backend lock must not look like a leak");
+        assert_eq!(
+            runner_held, 0,
+            "other backend lock must not look like a leak"
+        );
         other.rollback().await?;
         Ok(())
     })
@@ -4543,7 +4549,10 @@ fn review_candidate_recheck_returns_promoted_when_live_row_exists_before_enqueue
         let verdict = runner
             .evaluate_candidate(&cand.channel, &cand.model, UnixMillis(at), strict)
             .await?;
-        assert!(matches!(verdict, crate::promote::CandidateDecision::Blocked(_)));
+        assert!(matches!(
+            verdict,
+            crate::promote::CandidateDecision::Blocked(_)
+        ));
         let ids = lock_ids_for(&store, &ch, at).await?;
         let sink = WriteAlertSink::new(Vec::new());
         let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
