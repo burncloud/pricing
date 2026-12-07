@@ -205,18 +205,18 @@ where
         let table = MappingTable::new(OfficialModels::new(known), rules.clone());
         let (offered, cands, promoted, queued) =
             self.sync_models(&rec.id, &list, &table, at).await?;
-        let plan = self
+        let listing = self
             .prices
             .plan_listing(&rec.id, &offered, &cands, at)
             .await?;
         self.prices
-            .apply_listing(self.catalog, &rec.id, &plan, at)
+            .apply_listing(self.catalog, &rec.id, &listing, at)
             .await
             .map_err(OnboardError::Apply)?;
         Ok(OnboardOutcome::Completed {
             promoted,
             queued,
-            listed: plan.changes.len(),
+            listed: listing.changes.len(),
         })
     }
 
@@ -305,11 +305,13 @@ where
         };
         let id = key_id("price", &ch.0, &tgt.model.0, Some(cand_at.0));
         let st = (FetchStatus::Succeeded, MappingStatus::Mapped);
-        Ok(match self.review(id, ch, tgt.model.clone(), cand_at, st).await? {
-            Some(true) => (1, 0),
-            Some(false) => (0, 1),
-            None => (0, 0),
-        })
+        Ok(
+            match self.review(id, ch, tgt.model.clone(), cand_at, st).await? {
+                Some(true) => (1, 0),
+                Some(false) => (0, 1),
+                None => (0, 0),
+            },
+        )
     }
 
     async fn review(
@@ -600,10 +602,34 @@ mod tests {
 
             let ok_md = off_md("$1.25", "$10.00");
             let cases = [
-                (101_u64, "{bad", Ok(ok_md), QINIU_MODEL_LIST_SOURCE_ID, &parse_r),
-                (102, QINIU_JSON, Err("raw-auth-detail"), OPENAI_SOURCE_ID, &fetch_r),
-                (103, QINIU_JSON, Ok("bad-md".to_owned()), OPENAI_SOURCE_ID, &parse_r),
-                (104, QINIU_JSON, Ok(TIERED_MD.to_owned()), OPENAI_SOURCE_ID, &parse_r),
+                (
+                    101_u64,
+                    "{bad",
+                    Ok(ok_md),
+                    QINIU_MODEL_LIST_SOURCE_ID,
+                    &parse_r,
+                ),
+                (
+                    102,
+                    QINIU_JSON,
+                    Err("raw-auth-detail"),
+                    OPENAI_SOURCE_ID,
+                    &fetch_r,
+                ),
+                (
+                    103,
+                    QINIU_JSON,
+                    Ok("bad-md".to_owned()),
+                    OPENAI_SOURCE_ID,
+                    &parse_r,
+                ),
+                (
+                    104,
+                    QINIU_JSON,
+                    Ok(TIERED_MD.to_owned()),
+                    OPENAI_SOURCE_ID,
+                    &parse_r,
+                ),
             ];
             for (ts, m_body, o_res, src, reason) in cases {
                 clk.0.store(ts, Ordering::Relaxed);
@@ -656,16 +682,28 @@ mod tests {
             assert_eq!(registry.get(&ch1.id).await.unwrap(), ch1);
             assert_eq!(models.0.lock().unwrap().0["ch-qiniu-1"].len(), 5);
             let gpt5 = ModelId("gpt-5".to_owned());
-            let sv = prices.selling_at(&ch1.id, &gpt5, UnixMillis(1_000)).await.unwrap();
-            let ov = prices.official_at(&plat, &gpt5, UnixMillis(1_000)).await.unwrap();
+            let sv = prices
+                .selling_at(&ch1.id, &gpt5, UnixMillis(1_000))
+                .await
+                .unwrap();
+            let ov = prices
+                .official_at(&plat, &gpt5, UnixMillis(1_000))
+                .await
+                .unwrap();
             assert_eq!((sv.selling, sv.cost), (ov.prices, ov.prices));
             assert_eq!(sv.discount.0.as_str(), NO_DISCOUNT_VERSION_ID);
             let nano = ModelId("gpt-5-nano".to_owned());
-            assert!(prices.selling_at(&ch1.id, &nano, UnixMillis(1_000)).await.is_ok());
+            assert!(prices
+                .selling_at(&ch1.id, &nano, UnixMillis(1_000))
+                .await
+                .is_ok());
             assert_eq!(cat.0.lock().unwrap().len(), 1);
             assert_eq!(cat.0.lock().unwrap()[0].model.0, "gpt-5");
 
-            assert_eq!(ob.register(&ch1, &rules, &clk).await.unwrap(), done(0, 0, 0));
+            assert_eq!(
+                ob.register(&ch1, &rules, &clk).await.unwrap(),
+                done(0, 0, 0)
+            );
             clk.0.store(2_000, Ordering::Relaxed);
             assert_eq!(ob.trigger(&ch1, &rules, &clk).await.unwrap(), done(0, 0, 0));
             assert_eq!(count(&pool, "official_price_versions").await, 3);
@@ -677,7 +715,10 @@ mod tests {
             clk.0.store(3_000, Ordering::Relaxed);
             net.0.lock().unwrap().1 = Ok(off_md("$10.00", "$20.00"));
             assert_eq!(ob.trigger(&ch1, &rules, &clk).await.unwrap(), done(0, 1, 0));
-            let kept = prices.selling_at(&ch1.id, &gpt5, UnixMillis(3_000)).await.unwrap();
+            let kept = prices
+                .selling_at(&ch1.id, &gpt5, UnixMillis(3_000))
+                .await
+                .unwrap();
             assert_eq!(kept.selling, ov.prices);
             clk.0.store(4_000, Ordering::Relaxed);
             assert_eq!(ob.trigger(&ch1, &rules, &clk).await.unwrap(), done(0, 0, 0));
@@ -688,7 +729,10 @@ mod tests {
             let ch2 = reg("ch-qiniu-2", "vault/qiniu-2", 5_000);
             let fail = ob.register(&ch2, &rules, &clk).await.unwrap();
             assert_eq!(fail, OnboardOutcome::Failed);
-            assert_eq!(failures.take()[0].reason, FailureReason::Store(STORE_ERR.to_owned()));
+            assert_eq!(
+                failures.take()[0].reason,
+                FailureReason::Store(STORE_ERR.to_owned())
+            );
             models.0.lock().unwrap().2 = false;
             clk.0.store(5_001, Ordering::Relaxed);
             assert_eq!(ob.trigger(&ch2, &rules, &clk).await.unwrap(), done(2, 2, 1));
