@@ -244,11 +244,7 @@ where
             promoted += p;
             queued += q;
             if let MaxOutputTokens::Known(max_output_tokens) = entry.max_output_tokens {
-                cands.push(ListingCandidate {
-                    model: mid,
-                    official: tgt.model,
-                    max_output_tokens,
-                });
+                cands.push(ListingCandidate::new(mid, tgt.model, max_output_tokens));
             }
         }
         Ok((offered, cands, promoted, queued))

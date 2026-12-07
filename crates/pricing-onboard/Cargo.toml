@@ -15,7 +15,7 @@ pricing-fetch = { path = "../pricing-fetch", version = "=0.1.0" }
 pricing-guard = { path = "../pricing-guard", version = "=0.1.0" }
 pricing-mapping = { path = "../pricing-mapping", version = "=0.2.1" }
 pricing-openai = { path = "../pricing-openai", version = "=0.1.0" }
-pricing-postgres = { path = "../pricing-postgres", version = "=0.2.0" }
+pricing-postgres = { path = "../pricing-postgres", version = "=0.3.0" }
 pricing-qiniu = { path = "../pricing-qiniu", version = "=0.2.0" }
 thiserror = "=2.0.21"
 
