@@ -463,7 +463,8 @@ mod tests {
     }
 
     type Calls = Vec<(AdapterId, String, String)>;
-    struct MockNet(Mutex<(Result<String, String>, Result<String, String>, Calls)>);
+    type FetchResult = Result<String, String>;
+    struct MockNet(Mutex<(FetchResult, FetchResult, Calls)>);
     impl FetchTransport for MockNet {
         fn fetch_models(
             &self,
@@ -574,7 +575,7 @@ mod tests {
 
             let bad = ob.register(&reg("ch-bad", "", 99), &rules, &clk).await;
             assert!(matches!(bad, Err(OnboardError::Registry(_))));
-            assert!(net.0.lock().unwrap().2.is_empty());
+            assert_eq!(net.0.lock().unwrap().2, Calls::new());
 
             let out = ob.register(&ch1, &rules, &clk).await.unwrap();
             assert_eq!(out, OnboardOutcome::Failed);
