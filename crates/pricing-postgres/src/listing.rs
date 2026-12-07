@@ -26,11 +26,24 @@ pub enum ListingAction {
 ///
 /// `model` 是渠道模型名原文（目录的键、用户请求里的模型名），`official` 是映射到的官网模型名（生效售价的键），`max_output_tokens` 来自 `OutputLimitEntry`；调用方只传 `OutputLimitBatch.with_limit` 里的条目。
 #[allow(missing_docs, reason = "字段说明写在结构体文档里")]
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListingCandidate {
     pub model: ModelId,
     pub official: ModelId,
     pub max_output_tokens: NonZeroU64,
+}
+
+impl ListingCandidate {
+    /// 构造参与上下架决策的候选模型。
+    #[must_use]
+    pub const fn new(model: ModelId, official: ModelId, max_output_tokens: NonZeroU64) -> Self {
+        Self {
+            model,
+            official,
+            max_output_tokens,
+        }
+    }
 }
 
 /// 计划中需要写入目录的一条上下架变更：`model` 为渠道模型名原文，`action` 为目标上下架动作，`max_output_tokens` 为大于 0 的最大输出 token 数（下架时沿用上次上架时的值）。
