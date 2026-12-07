@@ -88,6 +88,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "channel-registry"
+version = "0.1.0"
+source = "git+https://github.com/burncloud/supply?rev=3321676d00276c359e5b15c012282b345d8926a3#3321676d00276c359e5b15c012282b345d8926a3"
+dependencies = [
+ "kernel",
+ "sqlx",
+ "thiserror",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -719,6 +729,24 @@ version = "0.2.1"
 dependencies = [
  "kernel",
  "thiserror",
+]
+
+[[package]]
+name = "pricing-onboard"
+version = "0.1.0"
+dependencies = [
+ "billing",
+ "channel-registry",
+ "kernel",
+ "pricing-fetch",
+ "pricing-guard",
+ "pricing-mapping",
+ "pricing-openai",
+ "pricing-postgres",
+ "pricing-qiniu",
+ "sqlx",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
