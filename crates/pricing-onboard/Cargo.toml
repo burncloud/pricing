@@ -1,0 +1,27 @@
+[package]
+name = "pricing-onboard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "渠道登记后自动触发首次抓取（模型清单、官网全价版本与幂等上架）。"
+
+[dependencies]
+billing = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
+channel-registry = { git = "https://github.com/burncloud/supply", rev = "3321676d00276c359e5b15c012282b345d8926a3", version = "=0.1.0" }
+kernel = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
+pricing-fetch = { path = "../pricing-fetch", version = "=0.1.0" }
+pricing-guard = { path = "../pricing-guard", version = "=0.1.0" }
+pricing-mapping = { path = "../pricing-mapping", version = "=0.2.1" }
+pricing-openai = { path = "../pricing-openai", version = "=0.1.0" }
+pricing-postgres = { path = "../pricing-postgres", version = "=0.3.0" }
+pricing-qiniu = { path = "../pricing-qiniu", version = "=0.2.0" }
+thiserror = "=2.0.21"
+
+[dev-dependencies]
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "time"] }
+
+[lints]
+workspace = true
