@@ -3291,11 +3291,7 @@ fn nz(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).expect("nonzero")
 }
 fn cand(model: &str, official: &str, tokens: u64) -> ListingCandidate {
-    ListingCandidate {
-        model: mid(model),
-        official: mid(official),
-        max_output_tokens: nz(tokens),
-    }
+    ListingCandidate::new(mid(model), mid(official), nz(tokens))
 }
 fn c4k(model: &str) -> ListingCandidate {
     cand(model, model, 4096)
