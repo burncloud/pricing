@@ -1,4 +1,5 @@
 //! 渠道登记后自动首次抓取：内置地址与适配器，仅传 `KeyRef`，七牛按官网全价入库并幂等上架。
+//! 同一渠道的 `fetch_failed` 待确认按「渠道 + 模型占位符」去重，触发时刻不进入键，因此不重复入队、不重复告警。
 
 #![forbid(unsafe_code)]
 
@@ -145,6 +146,10 @@ where
 
     /// 对已登记渠道触发幂等首次抓取：地址与适配器由类型内置，七牛按官网全价（不抓折扣），抓取失败不写入并转交 `T-0012-8`。
     ///
+    /// 渠道级 `fetch_failed` 待确认的去重键是 `onboard:fetch:{渠道字节数}:{渠道}:*`（[`CHANNEL_FETCH_MODEL`]），不含触发时刻。
+    /// 同一渠道在同一时刻重试，或时钟前进后再次失败，都命中这条主键：不插入第二行，也不重复告警。
+    /// 映射失败和带候选时刻的价格拦截仍用各自的键，不受这条去重影响。
+    ///
     /// # Errors
     ///
     /// 内置配置、价格/队列读写或目录写入失败返回对应 [`OnboardError`]。
@@ -261,7 +266,7 @@ where
         self.failures
             .report(FetchFailure::new(sid, at, reason))
             .await;
-        let id = key_id("fetch", &ch.0, CHANNEL_FETCH_MODEL, Some(at.0));
+        let id = key_id("fetch", &ch.0, CHANNEL_FETCH_MODEL, None);
         let model = ModelId(CHANNEL_FETCH_MODEL.to_owned());
         let st = (FetchStatus::Failed, MappingStatus::Mapped);
         let _ = self.review(id, ch, model, at, st).await?;
@@ -385,7 +390,8 @@ mod tests {
     use sqlx::postgres::PgPoolOptions;
 
     use super::{
-        FetchTransport, OnboardError, OnboardOutcome, Onboarder, FETCH_ERR, PARSE_ERR, STORE_ERR,
+        FetchTransport, OnboardError, OnboardOutcome, Onboarder, CHANNEL_FETCH_MODEL, FETCH_ERR,
+        PARSE_ERR, STORE_ERR,
     };
 
     const QINIU_JSON: &str = concat!(
@@ -647,6 +653,91 @@ mod tests {
             let log = String::from_utf8(alerts.into_inner()).unwrap();
             assert!(log.contains("fetch_failed"));
             assert!(!log.contains("raw-auth-detail") && !log.contains("vault/qiniu-1"));
+        });
+    }
+
+    #[test]
+    fn fetch_failed_pending_stays_one_row_after_the_clock_advances() {
+        run_rt(async {
+            let (pool, registry, prices) = open_pool().await;
+            let models = MemModels(Mutex::new((BTreeMap::new(), 0, false)));
+            let cat = MemCat(Mutex::new(vec![]));
+            let net = MockNet(Mutex::new((
+                Err("down".to_owned()),
+                Ok(off_md("$1.25", "$10.00")),
+                vec![],
+            )));
+            let failures = RecordingFailureSink::new();
+            let alerts = WriteAlertSink::new(Vec::<u8>::new());
+            let ob = Onboarder::new(&registry, &prices, &models, &cat, &net, &failures, &alerts);
+            let rules = MappingRules::new([]).unwrap();
+            let clk = TestClk(AtomicU64::new(100));
+            let ch1 = reg("ch-qiniu-1", "vault/qiniu-1", 100);
+
+            let first = ob.register(&ch1, &rules, &clk).await.unwrap();
+            assert_eq!(first, OnboardOutcome::Failed);
+            let pend = prices.pending_confirmations().await.unwrap();
+            assert_eq!(pend.len(), 1);
+            assert_eq!(pend[0].channel, ch1.id);
+            assert_eq!(pend[0].model.0, CHANNEL_FETCH_MODEL);
+            assert_eq!(pend[0].candidate_at, None);
+            assert_eq!(pend[0].created_at, UnixMillis(100));
+            assert_eq!(pend[0].reasons, vec!["fetch_failed"]);
+            let kept = pend[0].id.clone();
+            assert_eq!(kept, "onboard:fetch:10:ch-qiniu-1:*");
+
+            let retry = ob.trigger(&ch1, &rules, &clk).await.unwrap();
+            assert_eq!(retry, OnboardOutcome::Failed);
+            assert_eq!(prices.pending_confirmations().await.unwrap().len(), 1);
+
+            for ts in [2_000_u64, 3_000] {
+                clk.0.store(ts, Ordering::Relaxed);
+                let again = ob.trigger(&ch1, &rules, &clk).await.unwrap();
+                assert_eq!(again, OnboardOutcome::Failed);
+                let rows = prices.pending_confirmations().await.unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].id, kept);
+                assert_eq!(rows[0].created_at, UnixMillis(100));
+            }
+
+            let ch2 = reg("ch-qiniu-2", "vault/qiniu-2", 3_000);
+            let other = ob.register(&ch2, &rules, &clk).await.unwrap();
+            assert_eq!(other, OnboardOutcome::Failed);
+            clk.0.store(4_000, Ordering::Relaxed);
+            assert_eq!(
+                ob.trigger(&ch1, &rules, &clk).await.unwrap(),
+                OnboardOutcome::Failed
+            );
+            assert_eq!(
+                ob.trigger(&ch2, &rules, &clk).await.unwrap(),
+                OnboardOutcome::Failed
+            );
+            let rows = prices.pending_confirmations().await.unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].id, kept);
+            assert_eq!(rows[1].id, "onboard:fetch:10:ch-qiniu-2:*");
+            assert_eq!(rows[1].channel, ch2.id);
+            assert_eq!(rows[1].created_at, UnixMillis(3_000));
+            assert_eq!(count(&pool, "official_price_versions").await, 0);
+            assert_eq!(count(&pool, "selling_price_versions").await, 0);
+            assert_eq!(failures.take().len(), 7);
+
+            let log = String::from_utf8(alerts.into_inner()).unwrap();
+            assert_eq!(log.lines().count(), 2);
+            assert!(log.lines().all(|line| line.contains("fetch_failed")));
+            assert_eq!(
+                log.lines()
+                    .filter(|line| line.contains("ch-qiniu-1"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                log.lines()
+                    .filter(|line| line.contains("ch-qiniu-2"))
+                    .count(),
+                1
+            );
+            assert!(!log.contains("vault/"));
         });
     }
 
