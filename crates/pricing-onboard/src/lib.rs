@@ -704,8 +704,14 @@ mod tests {
             let other = ob.register(&ch2, &rules, &clk).await.unwrap();
             assert_eq!(other, OnboardOutcome::Failed);
             clk.0.store(4_000, Ordering::Relaxed);
-            assert_eq!(ob.trigger(&ch1, &rules, &clk).await.unwrap(), OnboardOutcome::Failed);
-            assert_eq!(ob.trigger(&ch2, &rules, &clk).await.unwrap(), OnboardOutcome::Failed);
+            assert_eq!(
+                ob.trigger(&ch1, &rules, &clk).await.unwrap(),
+                OnboardOutcome::Failed
+            );
+            assert_eq!(
+                ob.trigger(&ch2, &rules, &clk).await.unwrap(),
+                OnboardOutcome::Failed
+            );
             let rows = prices.pending_confirmations().await.unwrap();
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].id, kept);
@@ -719,8 +725,18 @@ mod tests {
             let log = String::from_utf8(alerts.into_inner()).unwrap();
             assert_eq!(log.lines().count(), 2);
             assert!(log.lines().all(|line| line.contains("fetch_failed")));
-            assert_eq!(log.lines().filter(|line| line.contains("ch-qiniu-1")).count(), 1);
-            assert_eq!(log.lines().filter(|line| line.contains("ch-qiniu-2")).count(), 1);
+            assert_eq!(
+                log.lines()
+                    .filter(|line| line.contains("ch-qiniu-1"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                log.lines()
+                    .filter(|line| line.contains("ch-qiniu-2"))
+                    .count(),
+                1
+            );
             assert!(!log.contains("vault/"));
         });
     }
