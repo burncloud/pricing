@@ -1,6 +1,6 @@
 //! 渠道登记后自动首次抓取：内置地址与适配器，仅传 `KeyRef`，七牛按官网全价入库并幂等上架。
 //! 同一渠道的 `fetch_failed` 待确认按「渠道 + 模型占位符」去重，触发时刻不进入键，因此不重复入队、不重复告警。
-//! 升级前由 #62 写入的旧键 `onboard:fetch:{渠道字节数}:{渠道}:*:{时刻}` 视为同一条渠道级 `fetch_failed`：仍存在这种行时不再插入新键、不再告警。`pending_confirmations` 拒绝改写与删除，旧行保留。
+//! 升级前由 #62 写入的旧键 `onboard:fetch:{渠道字节数}:{渠道}:*:{时刻}` 视为同一条渠道级 `fetch_failed`：仍存在这种行时不再插入新键、不再告警，且通过条件与部分索引查询判断，不扫描 `pending_confirmations` 全表。`pending_confirmations` 拒绝改写与删除，旧行保留。
 
 #![forbid(unsafe_code)]
 
@@ -15,15 +15,15 @@ use channel_registry::{
 use kernel::model::{ChannelId, ModelId, PlatformId, UnixMillis};
 use kernel::ports::Clock;
 use pricing_fetch::{FailureReason, FailureSink, FetchFailure, SourceError, SourceId, VersionSink};
-use pricing_guard::{ChangeThreshold, FetchStatus, MappingStatus};
+use pricing_guard::{BlockReason, ChangeThreshold, FetchStatus, MappingStatus};
 use pricing_mapping::{MappingOutcome, MappingRules, MappingTable, OfficialModel, OfficialModels};
 use pricing_openai::{
     parse_official_pricing, OfficialPriceSink, OPENAI_PLATFORM_ID, OPENAI_PRICING_URL,
     OPENAI_SOURCE_ID,
 };
 use pricing_postgres::{
-    AlertSink, ApplyError, CandidateCheck, CatalogSink, ListingCandidate, PendingConfirmation,
-    PlanError, PostgresPriceVersions, PromoteError, ProposeError, ReviewOutcome, StoreError,
+    AlertSink, ApplyError, CandidateCheck, CatalogSink, ListingCandidate, PlanError,
+    PostgresPriceVersions, PromoteError, ProposeError, ReviewOutcome, StoreError,
 };
 use pricing_qiniu::{
     parse_qiniu_model_list, MaxOutputTokens, QiniuModelList, QiniuServiceStatus,
@@ -150,7 +150,7 @@ where
     /// 渠道级 `fetch_failed` 待确认的去重键是 `onboard:fetch:{渠道字节数}:{渠道}:*`（[`CHANNEL_FETCH_MODEL`]），不含触发时刻。
     /// 同一渠道在同一时刻重试，或时钟前进后再次失败，都命中这条主键：不插入第二行，也不重复告警。
     /// 升级前由 #62 写入的旧键 `onboard:fetch:{渠道字节数}:{渠道}:*:{时刻}`（时刻为一段十进制数字）与新键等价：
-    /// 该渠道仍有模型为 [`CHANNEL_FETCH_MODEL`]、`candidate_at` 为空、原因仅为 `fetch_failed` 的这种行时，不再插入新键、不再告警。
+    /// 该渠道仍有模型为 [`CHANNEL_FETCH_MODEL`]、`candidate_at` 为空、原因仅为 `fetch_failed` 的这种行时，通过带条件与部分索引的查询直接判断，不再全表扫描、不再插入新键、不再告警。
     /// `pending_confirmations` 拒绝 `UPDATE` 与 `DELETE`，旧行保留，不改写成新键。
     /// 映射失败（`onboard:map:`）、候选（`onboard:cand:`）和带候选时刻的价格拦截（`onboard:price:`）仍用各自的键，不受这条去重影响。
     ///
@@ -284,14 +284,17 @@ where
         &self,
         ch: &ChannelId,
     ) -> Result<bool, OnboardError<C::Error>> {
-        let rows = self
-            .prices
-            .pending_confirmations()
+        let model = ModelId(CHANNEL_FETCH_MODEL.to_owned());
+        let prefix = legacy_channel_fetch_prefix(&ch.0);
+        self.prices
+            .has_pending_without_candidate_numeric_suffix(
+                ch,
+                &model,
+                &[BlockReason::FetchFailed],
+                &prefix,
+            )
             .await
-            .map_err(OnboardError::Price)?;
-        Ok(rows
-            .iter()
-            .any(|row| legacy_channel_fetch_failed(row, &ch.0)))
+            .map_err(OnboardError::Price)
     }
 
     async fn sync_price(
@@ -389,39 +392,8 @@ fn key_id(tag: &str, ch: &str, name: &str, at: Option<u64>) -> String {
     }
 }
 
-fn legacy_channel_fetch_failed(row: &PendingConfirmation, channel: &str) -> bool {
-    let fetch_failed = row.reasons.len() == 1
-        && row
-            .reasons
-            .first()
-            .is_some_and(|reason| reason == "fetch_failed");
-    row.channel.0 == channel
-        && row.model.0 == CHANNEL_FETCH_MODEL
-        && row.candidate_at.is_none()
-        && fetch_failed
-        && legacy_channel_fetch_id(&row.id, channel)
-}
-
-fn legacy_channel_fetch_id(id: &str, channel: &str) -> bool {
-    let Some(rest) = id.strip_prefix("onboard:fetch:") else {
-        return false;
-    };
-    let Some((len_text, tail)) = rest.split_once(':') else {
-        return false;
-    };
-    let Ok(len) = len_text.parse::<usize>() else {
-        return false;
-    };
-    if tail.as_bytes().get(..len) != Some(channel.as_bytes()) {
-        return false;
-    }
-    let Some(stamp) = tail
-        .get(len..)
-        .and_then(|suffix| suffix.strip_prefix(":*:"))
-    else {
-        return false;
-    };
-    !stamp.is_empty() && stamp.bytes().all(|byte| byte.is_ascii_digit())
+fn legacy_channel_fetch_prefix(channel: &str) -> String {
+    format!("onboard:fetch:{}:{channel}:*:", channel.len())
 }
 
 #[cfg(test)]
@@ -437,6 +409,7 @@ mod tests {
     use kernel::model::{ChannelId, ModelId, PlatformId, UnixMillis};
     use kernel::ports::Clock;
     use pricing_fetch::{FailureReason, RecordingFailureSink, SourceError, VersionSink};
+    use pricing_guard::BlockReason;
     use pricing_mapping::{ChannelModelName, MappingRule, MappingRules, OfficialModel};
     use pricing_openai::{OPENAI_PLATFORM_ID, OPENAI_PRICING_URL, OPENAI_SOURCE_ID};
     use pricing_postgres::{
@@ -568,6 +541,12 @@ mod tests {
     }
 
     async fn open_pool() -> (sqlx::PgPool, ChannelRegistry, PostgresPriceVersions) {
+        open_pool_with_max(4).await
+    }
+
+    async fn open_pool_with_max(
+        max_connections: u32,
+    ) -> (sqlx::PgPool, ChannelRegistry, PostgresPriceVersions) {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -579,7 +558,7 @@ mod tests {
             .unwrap();
         admin.close().await;
         let pool = PgPoolOptions::new()
-            .max_connections(4)
+            .max_connections(max_connections)
             .after_connect(move |conn, _| {
                 let target = schema.clone();
                 Box::pin(async move {
@@ -888,53 +867,87 @@ mod tests {
         });
     }
 
+    async fn insert_fetch_id(pool: &sqlx::PgPool, id: &str, channel: &str) {
+        sqlx::query(concat!(
+            "INSERT INTO pending_confirmations ",
+            "(id, channel, model, candidate_at, created_at, reasons) ",
+            "VALUES ($1, $2, '*', NULL, 100, 'fetch_failed')",
+        ))
+        .bind(id)
+        .bind(channel)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn has_legacy_fetch(prices: &PostgresPriceVersions, channel: &str) -> bool {
+        let ch = ChannelId(channel.to_owned());
+        let model = ModelId(CHANNEL_FETCH_MODEL.to_owned());
+        let prefix = super::legacy_channel_fetch_prefix(channel);
+        prices
+            .has_pending_without_candidate_numeric_suffix(
+                &ch,
+                &model,
+                &[BlockReason::FetchFailed],
+                &prefix,
+            )
+            .await
+            .unwrap()
+    }
+
     #[test]
     fn legacy_fetch_id_matches_only_timestamped_channel_keys() {
-        let channel = "ch-qiniu-1";
-        let yes = [
-            "onboard:fetch:10:ch-qiniu-1:*:100",
-            "onboard:fetch:10:ch-qiniu-1:*:0",
-        ];
-        let no = [
-            "onboard:fetch:10:ch-qiniu-1:*",
-            "onboard:map:10:ch-qiniu-1:unknown-x",
-            "onboard:cand:10:ch-qiniu-1:gpt-5:1000",
-            "onboard:price:10:ch-qiniu-1:gpt-5:1000",
-            "onboard:fetch:10:ch-qiniu-2:*:100",
-            "onboard:fetch:9:ch-qiniu-1:*:100",
-            "onboard:fetch:11:ch-qiniu-1:*:100",
-            "onboard:fetch:10:ch-qiniu-1:*:",
-            "onboard:fetch:10:ch-qiniu-1:*:100a",
-            "onboard:fetch:10:ch-qiniu-1:*:a100",
-            "onboard:fetch:10:ch-qiniu-1:gpt-5:100",
-            "onboard:fetch:10:ch-qiniu-1:*:100:1",
-            "onboard:fetch:10:ch-qiniu-1:*:+100",
-            "fetch:10:ch-qiniu-1:*:100",
-            "onboard:fetch:10ch-qiniu-1:*:100",
-            "",
-        ];
-        for id in yes {
-            assert!(super::legacy_channel_fetch_id(id, channel), "{id}");
-        }
-        for id in no {
-            assert!(!super::legacy_channel_fetch_id(id, channel), "{id}");
-        }
-        assert!(super::legacy_channel_fetch_id(
-            "onboard:fetch:3:a:b:*:7",
-            "a:b"
-        ));
-        assert!(!super::legacy_channel_fetch_id(
-            "onboard:fetch:1:a:b:*:7",
-            "a:b"
-        ));
-        assert!(super::legacy_channel_fetch_id(
-            "onboard:fetch:3:渠:*:7",
-            "渠"
-        ));
-        assert!(!super::legacy_channel_fetch_id(
-            "onboard:fetch:1:渠:*:7",
-            "渠"
-        ));
+        assert_eq!(
+            super::legacy_channel_fetch_prefix("ch-qiniu-1"),
+            "onboard:fetch:10:ch-qiniu-1:*:"
+        );
+        assert_eq!(
+            super::legacy_channel_fetch_prefix("a:b"),
+            "onboard:fetch:3:a:b:*:"
+        );
+        assert_eq!(
+            super::legacy_channel_fetch_prefix("渠"),
+            "onboard:fetch:3:渠:*:"
+        );
+        run_rt(async {
+            let (pool, _, prices) = open_pool().await;
+            let no = [
+                "onboard:fetch:10:ch-qiniu-1:*",
+                "onboard:map:10:ch-qiniu-1:unknown-x",
+                "onboard:cand:10:ch-qiniu-1:gpt-5:1000",
+                "onboard:price:10:ch-qiniu-1:gpt-5:1000",
+                "onboard:fetch:10:ch-qiniu-2:*:100",
+                "onboard:fetch:9:ch-qiniu-1:*:100",
+                "onboard:fetch:11:ch-qiniu-1:*:100",
+                "onboard:fetch:10:ch-qiniu-1:*:",
+                "onboard:fetch:10:ch-qiniu-1:*:100a",
+                "onboard:fetch:10:ch-qiniu-1:*:a100",
+                "onboard:fetch:10:ch-qiniu-1:gpt-5:100",
+                "onboard:fetch:10:ch-qiniu-1:*:100:1",
+                "onboard:fetch:10:ch-qiniu-1:*:+100",
+                "fetch:10:ch-qiniu-1:*:100",
+                "onboard:fetch:10ch-qiniu-1:*:100",
+            ];
+            for id in no {
+                insert_fetch_id(&pool, id, "ch-qiniu-1").await;
+            }
+            assert!(!has_legacy_fetch(&prices, "ch-qiniu-1").await);
+            insert_fetch_id(&pool, "onboard:fetch:10:ch-qiniu-1:*:100", "ch-qiniu-1").await;
+            assert!(has_legacy_fetch(&prices, "ch-qiniu-1").await);
+
+            insert_fetch_id(&pool, "onboard:fetch:10:ch-qiniu-0:*:0", "ch-qiniu-0").await;
+            assert!(has_legacy_fetch(&prices, "ch-qiniu-0").await);
+
+            insert_fetch_id(&pool, "onboard:fetch:1:a:b:*:7", "a:b").await;
+            assert!(!has_legacy_fetch(&prices, "a:b").await);
+            insert_fetch_id(&pool, "onboard:fetch:3:a:b:*:7", "a:b").await;
+            assert!(has_legacy_fetch(&prices, "a:b").await);
+
+            insert_fetch_id(&pool, "onboard:fetch:1:渠:*:7", "渠").await;
+            assert!(!has_legacy_fetch(&prices, "渠").await);
+            insert_fetch_id(&pool, "onboard:fetch:3:渠:*:7", "渠").await;
+            assert!(has_legacy_fetch(&prices, "渠").await);
+        });
     }
 
     #[test]
@@ -1169,5 +1182,158 @@ mod tests {
 
     fn count_prefix(rows: &[PendingConfirmation], tag: &str) -> usize {
         rows.iter().filter(|row| row.id.starts_with(tag)).count()
+    }
+
+    async fn seed_unrelated_pending(pool: &sqlx::PgPool) {
+        sqlx::query(concat!(
+            "INSERT INTO pending_confirmations ",
+            "(id, channel, model, candidate_at, created_at, reasons) ",
+            "SELECT 'onboard:price:10:ch-qiniu-1:gpt-' || g::text || ':' || (10000 + g)::text, ",
+            "'ch-qiniu-1', 'gpt-' || g::text, 10000 + g, 10000 + g, 'price_change:input' ",
+            "FROM generate_series(1, 1000) AS g",
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(concat!(
+            "INSERT INTO pending_confirmations ",
+            "(id, channel, model, candidate_at, created_at, reasons) ",
+            "SELECT 'onboard:map:10:ch-qiniu-1:unknown-' || g::text, ",
+            "'ch-qiniu-1', 'unknown-' || g::text, NULL, 20000 + g, 'mapping_failed' ",
+            "FROM generate_series(1, 500) AS g",
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(concat!(
+            "INSERT INTO pending_confirmations ",
+            "(id, channel, model, candidate_at, created_at, reasons) ",
+            "SELECT 'onboard:fetch:13:ch-noise-' || lpad(g::text, 4, '0') || ':*:100', ",
+            "'ch-noise-' || lpad(g::text, 4, '0'), '*', NULL, 30000 + g, 'fetch_failed' ",
+            "FROM generate_series(1, 500) AS g",
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn pending_scan_stats(pool: &sqlx::PgPool) -> (i64, i64) {
+        sqlx::query("SELECT pg_stat_force_next_flush()")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("SELECT pg_stat_clear_snapshot()")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query_as(concat!(
+            "SELECT COALESCE(seq_scan, 0)::bigint, COALESCE(idx_scan, 0)::bigint ",
+            "FROM pg_stat_user_tables ",
+            "WHERE schemaname = current_schema() AND relname = 'pending_confirmations'",
+        ))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn count_id_prefix(pool: &sqlx::PgPool, prefix: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pending_confirmations WHERE pg_catalog.starts_with(id, $1)",
+        )
+        .bind(prefix)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn count_id_exact(pool: &sqlx::PgPool, id: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM pending_confirmations WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn fetch_failed_legacy_compat_avoids_full_table_scan_and_preserves_other_types() {
+        run_rt(async {
+            let (pool, registry, prices) = open_pool_with_max(1).await;
+            for row in legacy_seed() {
+                insert_pending(&pool, &row).await;
+            }
+            seed_unrelated_pending(&pool).await;
+            sqlx::query("ANALYZE pending_confirmations")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            let models = MemModels(Mutex::new((BTreeMap::new(), 0, false)));
+            let cat = MemCat(Mutex::new(vec![]));
+            let net = MockNet(Mutex::new((
+                Err("down".to_owned()),
+                Ok(off_md("$1.25", "$10.00")),
+                vec![],
+            )));
+            let failures = RecordingFailureSink::new();
+            let alerts = WriteAlertSink::new(Vec::<u8>::new());
+            let ob = Onboarder::new(&registry, &prices, &models, &cat, &net, &failures, &alerts);
+            let rules = MappingRules::new([]).unwrap();
+            let clk = TestClk(AtomicU64::new(2_000));
+            let ch1 = reg("ch-qiniu-1", "vault/qiniu-1", 100);
+            let ch2 = reg("ch-qiniu-2", "vault/qiniu-2", 100);
+            registry.upsert(&ch1).await.unwrap();
+            registry.upsert(&ch2).await.unwrap();
+
+            let (seq_before, idx_before) = pending_scan_stats(&pool).await;
+            assert_eq!(
+                ob.trigger(&ch1, &rules, &clk).await.unwrap(),
+                OnboardOutcome::Failed
+            );
+            clk.0.store(3_000, Ordering::Relaxed);
+            assert_eq!(
+                ob.trigger(&ch2, &rules, &clk).await.unwrap(),
+                OnboardOutcome::Failed
+            );
+            clk.0.store(4_000, Ordering::Relaxed);
+            assert_eq!(
+                ob.trigger(&ch2, &rules, &clk).await.unwrap(),
+                OnboardOutcome::Failed
+            );
+            let (seq_after, idx_after) = pending_scan_stats(&pool).await;
+            assert_eq!(seq_after, seq_before);
+            assert!(
+                idx_after >= idx_before + 3,
+                "before={idx_before}, after={idx_after}"
+            );
+
+            assert_eq!(count(&pool, "pending_confirmations").await, 2_014);
+            assert_eq!(count_id_prefix(&pool, "onboard:map:").await, 502);
+            assert_eq!(count_id_prefix(&pool, "onboard:cand:").await, 2);
+            assert_eq!(count_id_prefix(&pool, "onboard:price:").await, 1_002);
+            assert_eq!(
+                count_id_prefix(&pool, "onboard:fetch:10:ch-qiniu-1:").await,
+                1
+            );
+            assert_eq!(count_id_exact(&pool, LEGACY_ID).await, 1);
+            assert_eq!(count_id_exact(&pool, NEW_FETCH_ID).await, 1);
+            let log = String::from_utf8(alerts.into_inner()).unwrap();
+            assert_eq!(
+                log,
+                concat!(
+                    "event=\"price_confirmation_pending\" ",
+                    "id=\"onboard:fetch:10:ch-qiniu-2:*\" ",
+                    "channel=\"ch-qiniu-2\" model=\"*\" at=3000 ",
+                    "candidate_at=none reasons=\"fetch_failed\"\n",
+                )
+            );
+
+            let (seq_before_full, _) = pending_scan_stats(&pool).await;
+            assert_eq!(prices.pending_confirmations().await.unwrap().len(), 2_014);
+            let (seq_after_full, _) = pending_scan_stats(&pool).await;
+            assert!(
+                seq_after_full > seq_before_full,
+                "before={seq_before_full}, after={seq_after_full}"
+            );
+        });
     }
 }
