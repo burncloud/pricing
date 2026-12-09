@@ -137,6 +137,13 @@ const SELECT_PENDING: &str = concat!(
     "SELECT id, channel, model, candidate_at, created_at, reasons ",
     "FROM pending_confirmations ORDER BY created_at, id",
 );
+pub(crate) const SELECT_LATEST_PENDING_CANDIDATE: &str = concat!(
+    "SELECT id, channel, model, candidate_at, created_at, reasons ",
+    "FROM pending_confirmations ",
+    "WHERE channel = $1 AND model = $2 ",
+    "AND candidate_at IS NOT NULL AND candidate_at <= $3 ",
+    "ORDER BY candidate_at DESC LIMIT 1",
+);
 const SELECT_PENDING_FOR_CHECK: &str = concat!(
     "SELECT id, channel, model, candidate_at, created_at, reasons ",
     "FROM pending_confirmations WHERE id = $1 OR ",
@@ -722,6 +729,35 @@ impl PostgresPriceVersions {
         candidate_at: UnixMillis,
     ) -> Result<Option<PendingConfirmation>, PriceVersionError<StoreError>> {
         pending_by_candidate_on(&self.pool, channel, model, candidate_at).await
+    }
+
+    /// 查询指定渠道与模型下 `candidate_at` 非空且 `candidate_at <= at` 的最新一条待确认记录
+    /// （按 `candidate_at` 降序取 1 条）；无匹配记录时返回 `Ok(None)`。
+    ///
+    /// 查询走部分唯一索引 `pending_confirmations_candidate_key`，按 `(channel, model, candidate_at)` 定向检索，不扫描全表，也不命中 `candidate_at` 为空或其他渠道、模型的记录。
+    ///
+    /// # Errors
+    ///
+    /// 先校验 `channel` 与 `model`（任一为空返回 [`StoreError::Empty`]，任一含 `NUL` 返回 [`StoreError::Nul`]），再校验 `at`（大于 `i64::MAX` 返回 [`StoreError::ClockOutOfRange`]）；读到空文本或无法还原的记录返回 [`StoreError::Corrupt`]；数据库失败返回 [`StoreError::Database`]。
+    pub async fn latest_pending_candidate(
+        &self,
+        channel: &ChannelId,
+        model: &ModelId,
+        at: UnixMillis,
+    ) -> Result<Option<PendingConfirmation>, PriceVersionError<StoreError>> {
+        texts(&[&channel.0, &model.0]).map_err(PriceVersionError::Storage)?;
+        let at = clock(at).map_err(PriceVersionError::Storage)?;
+        let row = sqlx::query(SELECT_LATEST_PENDING_CANDIDATE)
+            .bind(channel.0.as_str())
+            .bind(model.0.as_str())
+            .bind(at)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage)?;
+        row.as_ref()
+            .map(read_pending)
+            .transpose()
+            .map_err(PriceVersionError::Storage)
     }
 
     pub(crate) async fn promote_selling_with_audit(

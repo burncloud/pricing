@@ -4768,6 +4768,323 @@ fn pending_conflict_recovery_reads_existing_and_preserves_errors() -> TestResult
     })
 }
 
+fn pending_row(
+    id: &str,
+    channel: &str,
+    model: &str,
+    candidate_at: Option<u64>,
+    created_at: u64,
+    reasons: &[&str],
+) -> PendingConfirmation {
+    PendingConfirmation {
+        id: id.into(),
+        channel: ChannelId(channel.into()),
+        model: ModelId(model.into()),
+        candidate_at: candidate_at.map(UnixMillis),
+        created_at: UnixMillis(created_at),
+        reasons: reasons.iter().map(|reason| (*reason).to_owned()).collect(),
+    }
+}
+
+async fn assert_latest_pending_input_validation(store: &PostgresPriceVersions) {
+    let cases = [
+        ("", "gpt-4o", 500, "empty"),
+        ("qiniu", "", 500, "empty"),
+        ("qi\0niu", "gpt-4o", 500, "nul"),
+        ("qiniu", "gpt\0x", 500, "nul"),
+        ("qiniu", "gpt-4o", u64::MAX, "clock"),
+        ("", "gpt-4o", u64::MAX, "empty"),
+        ("qi\0niu", "gpt-4o", u64::MAX, "nul"),
+    ];
+    for (chan, mdl, ts, want) in cases {
+        let res = store
+            .latest_pending_candidate(
+                &ChannelId(chan.into()),
+                &ModelId(mdl.into()),
+                UnixMillis(ts),
+            )
+            .await;
+        assert_err_code(res, want);
+    }
+}
+
+async fn seed_latest_pending_non_matching(
+    store: &PostgresPriceVersions,
+) -> Result<(PendingConfirmation, PendingConfirmation), String> {
+    let null_early = pending_row("p-null-1", "qiniu", "gpt-4o", None, 50, &["fetch_failed"]);
+    let null_late = pending_row(
+        "p-null-2",
+        "qiniu",
+        "gpt-4o",
+        None,
+        2_000,
+        &["mapping_failed"],
+    );
+    let other_ch_row = pending_row(
+        "p-other-ch",
+        "other-ch",
+        "gpt-4o",
+        Some(200),
+        200,
+        &["price_change:input"],
+    );
+    let other_mdl_row = pending_row(
+        "p-other-mdl",
+        "qiniu",
+        "gpt-4o-mini",
+        Some(250),
+        250,
+        &["price_change:output"],
+    );
+    for row in [&null_early, &null_late, &other_ch_row, &other_mdl_row] {
+        pv_ok(store.insert_pending(row).await)?;
+    }
+    Ok((other_ch_row, other_mdl_row))
+}
+
+#[test]
+fn latest_pending_candidate_filters_by_key_time_and_non_null() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let target_chan = ChannelId("qiniu".into());
+        let foreign_chan = ChannelId("other-ch".into());
+        let target_model = ModelId("gpt-4o".into());
+        let foreign_model = ModelId("gpt-4o-mini".into());
+
+        assert_eq!(
+            pv_ok(
+                store
+                    .latest_pending_candidate(&target_chan, &target_model, UnixMillis(1_000))
+                    .await
+            )?,
+            None
+        );
+
+        let (other_ch_row, other_mdl_row) = seed_latest_pending_non_matching(&store).await?;
+        assert_eq!(
+            pv_ok(
+                store
+                    .latest_pending_candidate(&target_chan, &target_model, UnixMillis(1_000))
+                    .await
+            )?,
+            None
+        );
+
+        let middle = pending_row(
+            "p-mid",
+            "qiniu",
+            "gpt-4o",
+            Some(200),
+            900,
+            &["price_change:input"],
+        );
+        let early = pending_row(
+            "p-early",
+            "qiniu",
+            "gpt-4o",
+            Some(100),
+            1_000,
+            &["price_change:output"],
+        );
+        let newest = pending_row(
+            "p-newest",
+            "qiniu",
+            "gpt-4o",
+            Some(400),
+            400,
+            &["price_change:input", "price_change:output"],
+        );
+        for row in [&middle, &early, &newest] {
+            pv_ok(store.insert_pending(row).await)?;
+        }
+
+        let max_at = u64::try_from(i64::MAX)?;
+        let expected = [
+            (99, None),
+            (100, Some(&early)),
+            (199, Some(&early)),
+            (200, Some(&middle)),
+            (399, Some(&middle)),
+            (400, Some(&newest)),
+            (max_at, Some(&newest)),
+        ];
+        for (ts, want) in expected {
+            let got = pv_ok(
+                store
+                    .latest_pending_candidate(&target_chan, &target_model, UnixMillis(ts))
+                    .await,
+            )?;
+            assert_eq!(got.as_ref(), want, "at={ts}");
+        }
+
+        assert_eq!(
+            pv_ok(
+                store
+                    .latest_pending_candidate(&foreign_chan, &target_model, UnixMillis(1_000))
+                    .await
+            )?,
+            Some(other_ch_row)
+        );
+        assert_eq!(
+            pv_ok(
+                store
+                    .latest_pending_candidate(&target_chan, &foreign_model, UnixMillis(1_000))
+                    .await
+            )?,
+            Some(other_mdl_row)
+        );
+        assert_eq!(
+            pv_ok(
+                store
+                    .latest_pending_candidate(
+                        &ChannelId("absent-ch".into()),
+                        &target_model,
+                        UnixMillis(1_000),
+                    )
+                    .await
+            )?,
+            None
+        );
+
+        assert_latest_pending_input_validation(&store).await;
+        Ok(())
+    })
+}
+
+async fn seed_latest_pending_noise(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(concat!(
+        "INSERT INTO pending_confirmations ",
+        "(id, channel, model, candidate_at, created_at, reasons) ",
+        "SELECT 'noise:model:' || g::text, 'qiniu', 'gpt-noise-' || g::text, ",
+        "10000 + g, 10000 + g, 'price_change:input' ",
+        "FROM generate_series(1, 1000) AS g",
+    ))
+    .execute(pool)
+    .await?;
+    sqlx::query(concat!(
+        "INSERT INTO pending_confirmations ",
+        "(id, channel, model, candidate_at, created_at, reasons) ",
+        "SELECT 'noise:null:' || g::text, 'qiniu', 'null-model-' || g::text, ",
+        "NULL, 20000 + g, 'mapping_failed' ",
+        "FROM generate_series(1, 500) AS g",
+    ))
+    .execute(pool)
+    .await?;
+    sqlx::query(concat!(
+        "INSERT INTO pending_confirmations ",
+        "(id, channel, model, candidate_at, created_at, reasons) ",
+        "SELECT 'noise:chan:' || g::text, 'ch-noise-' || lpad(g::text, 4, '0'), ",
+        "'gpt-4o', 30000 + g, 30000 + g, 'price_change:output' ",
+        "FROM generate_series(1, 500) AS g",
+    ))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[test]
+fn latest_pending_candidate_uses_partial_unique_index_without_seq_scan() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let pool = store.pool();
+        seed_latest_pending_noise(pool).await?;
+        let older = pending_row(
+            "target-100",
+            "qiniu",
+            "gpt-4o",
+            Some(100),
+            100,
+            &["price_change:input"],
+        );
+        let latest = pending_row(
+            "target-300",
+            "qiniu",
+            "gpt-4o",
+            Some(300),
+            300,
+            &["price_change:input"],
+        );
+        let without_cand = pending_row(
+            "target-null",
+            "qiniu",
+            "gpt-4o",
+            None,
+            400,
+            &["fetch_failed"],
+        );
+        for row in [&older, &latest, &without_cand] {
+            pv_ok(store.insert_pending(row).await)?;
+        }
+        sqlx::query("ANALYZE pending_confirmations")
+            .execute(pool)
+            .await?;
+
+        let target_chan = ChannelId("qiniu".into());
+        let target_model = ModelId("gpt-4o".into());
+        assert_eq!(
+            pv_ok(
+                store
+                    .latest_pending_candidate(&target_chan, &target_model, UnixMillis(250))
+                    .await
+            )?,
+            Some(older)
+        );
+        assert_eq!(
+            pv_ok(
+                store
+                    .latest_pending_candidate(&target_chan, &target_model, UnixMillis(500))
+                    .await
+            )?,
+            Some(latest)
+        );
+        assert_eq!(
+            pv_ok(
+                store
+                    .latest_pending_candidate(
+                        &target_chan,
+                        &ModelId("gpt-missing".into()),
+                        UnixMillis(500),
+                    )
+                    .await
+            )?,
+            None
+        );
+        assert_eq!(
+            pv_ok(
+                store
+                    .latest_pending_candidate(
+                        &ChannelId("ch-missing".into()),
+                        &target_model,
+                        UnixMillis(500),
+                    )
+                    .await
+            )?,
+            None
+        );
+
+        let explain_sql = format!("EXPLAIN {}", crate::store::SELECT_LATEST_PENDING_CANDIDATE);
+        for (chan, mdl, ts) in [
+            ("qiniu", "gpt-4o", 500_i64),
+            ("qiniu", "gpt-missing", 500_i64),
+            ("ch-missing", "gpt-4o", 500_i64),
+        ] {
+            let lines: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(explain_sql.clone()))
+                .bind(chan)
+                .bind(mdl)
+                .bind(ts)
+                .fetch_all(pool)
+                .await?;
+            let plan = lines.join("\n");
+            assert!(
+                plan.contains("pending_confirmations_candidate_key"),
+                "{plan}"
+            );
+            assert!(!plan.contains("Seq Scan"), "{plan}");
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn pending_conflict_read_back_prefers_the_id_hit_over_the_candidate_row() -> TestResult {
     run_pg(async {
