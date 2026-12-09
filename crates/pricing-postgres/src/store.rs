@@ -8,6 +8,7 @@ use billing::model::{
 };
 use billing::ports::PriceVersions;
 use kernel::model::{ChannelId, Currency, ModelId, Money, PlatformId, UnixMillis};
+use pricing_guard::BlockReason;
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::{Row, SqlSafeStr};
 
@@ -148,6 +149,19 @@ const SELECT_PENDING_BY_CANDIDATE: &str = concat!(
     "FROM pending_confirmations ",
     "WHERE channel = $1 AND model = $2 AND candidate_at = $3",
 );
+pub(crate) const SELECT_PENDING_NUMERIC_ID_EXISTS: &str = concat!(
+    "SELECT EXISTS (",
+    "SELECT 1 FROM pending_confirmations ",
+    "WHERE channel = $1 AND model = $2 AND candidate_at IS NULL ",
+    "AND reasons = $3 ",
+    "AND id COLLATE \"C\" >= $4 AND id COLLATE \"C\" < $5 ",
+    "AND pg_catalog.substr(id, pg_catalog.length($6::pg_catalog.text) + 1) <> '' ",
+    "AND pg_catalog.ltrim(",
+    "pg_catalog.substr(id, pg_catalog.length($6::pg_catalog.text) + 1), ",
+    "'0123456789'::pg_catalog.text",
+    ") = ''",
+    ")",
+);
 const INSERT_PENDING_AUTO_PROMOTION: &str = concat!(
     "INSERT INTO pending_auto_promotions (pending_id, channel, model, ",
     "candidate_at, selling_version_id, check_id, promoted_at) ",
@@ -259,6 +273,8 @@ impl PostgresPriceVersions {
     ///
     /// 迁移 0011（`selling_cost`）给 `selling_price_versions` 和 `selling_candidate_versions` 加进价列，存量行按所记官网价版本 × 折扣版本（`pricing:no-discount` 按 `1/1`）向上取整回填；执行前须先确认 `SELECT id FROM selling_price_versions s WHERE NOT EXISTS (SELECT 1 FROM official_price_versions o WHERE o.id = s.official);`（候选表同理）返回空，并确认 `SELECT id FROM selling_price_versions s WHERE NOT EXISTS (SELECT 1 FROM discount_versions d WHERE d.id = s.discount) AND s.discount <> 'pricing:no-discount';`（候选表同理）也返回空，即所记官网价版本和折扣版本都还在（`pricing:no-discount` 不在 `discount_versions` 里，要排除）。任一缺失，回填后进价列仍为 `NULL`，迁移会在 `SET NOT NULL` 时以 `23502` 失败；迁移在事务里执行，失败整体回滚，存量行、列和触发器都不变，补齐缺失版本后可重新迁移。
     ///
+    /// 迁移 0012（`pending_null_candidate_idx`）为 `pending_confirmations` 上 `candidate_at IS NULL` 的行建立非唯一部分索引 `(channel, model, reasons, id COLLATE "C")`，不改写存量行，无预检前提。
+    ///
     /// # Errors
     ///
     /// 迁移失败时返回 [`StoreError::Migrate`]。
@@ -314,6 +330,11 @@ impl PostgresPriceVersions {
                 11,
                 "selling_cost",
                 include_str!("../migrations/0011_selling_cost.sql"),
+            ),
+            migration(
+                12,
+                "pending_null_candidate_idx",
+                include_str!("../migrations/0012_pending_null_candidate_idx.sql"),
             ),
         ]);
         migrator.dangerous_set_table_name(MIGRATIONS_TABLE);
@@ -712,6 +733,45 @@ impl PostgresPriceVersions {
             .map(read_pending)
             .collect::<Result<Vec<_>, _>>()
             .map_err(PriceVersionError::Storage)
+    }
+
+    /// 判断 `pending_confirmations` 中是否存在满足条件的无候选待确认记录：
+    /// 渠道为 `channel`、模型为 `model`、`candidate_at` 为空、拦截原因列表与 `reasons` 精确一致（按 `BlockReason::code` 逗号拼接后全等），
+    /// 且记录 `id` 以 `id_prefix` 开头并紧跟至少一位 ASCII 十进制数字（`0`-`9`）。
+    ///
+    /// 查询走部分索引 `pending_confirmations_null_candidate_idx`，按 `(channel, model, reasons)` 与 `id_prefix` 的数字区间定向检索，不扫描全表，也不命中 `candidate_at` 非空或其他渠道、模型、原因的记录。
+    ///
+    /// # Errors
+    ///
+    /// 先校验 `channel`、`model`、`id_prefix`（任一为空返回 [`StoreError::Empty`]，任一含 `NUL` 返回 [`StoreError::Nul`]），再校验 `reasons` 非空（为空返回 [`StoreError::Empty`]）；数据库失败返回 [`StoreError::Database`]。
+    pub async fn has_pending_without_candidate_numeric_suffix(
+        &self,
+        channel: &ChannelId,
+        model: &ModelId,
+        reasons: &[BlockReason],
+        id_prefix: &str,
+    ) -> Result<bool, PriceVersionError<StoreError>> {
+        texts(&[&channel.0, &model.0, id_prefix]).map_err(PriceVersionError::Storage)?;
+        if reasons.is_empty() {
+            return Err(PriceVersionError::Storage(StoreError::Empty));
+        }
+        let joined = reasons
+            .iter()
+            .map(BlockReason::code)
+            .collect::<Vec<_>>()
+            .join(",");
+        let lower = format!("{id_prefix}0");
+        let upper = format!("{id_prefix}:");
+        sqlx::query_scalar(SELECT_PENDING_NUMERIC_ID_EXISTS)
+            .bind(channel.0.as_str())
+            .bind(model.0.as_str())
+            .bind(joined.as_str())
+            .bind(lower.as_str())
+            .bind(upper.as_str())
+            .bind(id_prefix)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(storage)
     }
 
     #[cfg(test)]

@@ -430,7 +430,7 @@ fn official_versions_follow_time_and_reject_mutation() {
                 .concat(),
             )
             .await,
-            "1,official|2,discount|3,selling|4,selling_candidates|5,channel_sale_coefficients|6,discount_reserved_id|7,pending_confirmations|8,listing_records|9,pending_candidate_unique|10,pending_auto_promotions|11,selling_cost"
+            "1,official|2,discount|3,selling|4,selling_candidates|5,channel_sale_coefficients|6,discount_reserved_id|7,pending_confirmations|8,listing_records|9,pending_candidate_unique|10,pending_auto_promotions|11,selling_cost|12,pending_null_candidate_idx"
         );
         assert_eq!(
             columns(store.pool(), "official_price_versions").await,
@@ -5120,7 +5120,10 @@ const fn pre_row(
 }
 
 async fn drop_migration_0011(pool: &sqlx::PgPool) -> TestResult {
-    sqlx::query("DELETE FROM _pricing_sqlx_migrations WHERE version = 11")
+    sqlx::query("DELETE FROM _pricing_sqlx_migrations WHERE version >= 11")
+        .execute(pool)
+        .await?;
+    sqlx::query("DROP INDEX IF EXISTS pending_confirmations_null_candidate_idx")
         .execute(pool)
         .await?;
     rewind_selling_cost(pool).await
@@ -5265,6 +5268,384 @@ fn migration_0011_backfills_cost_from_official_and_discount() -> TestResult {
             )],
         )
         .await?;
+        Ok(())
+    })
+}
+
+async fn insert_raw_pending_with_reason(
+    pool: &sqlx::PgPool,
+    id: &str,
+    channel: &str,
+    model: &str,
+    candidate_at: Option<i64>,
+    reasons: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(concat!(
+        "INSERT INTO pending_confirmations ",
+        "(id, channel, model, candidate_at, created_at, reasons) ",
+        "VALUES ($1, $2, $3, $4, 100, $5)",
+    ))
+    .bind(id)
+    .bind(channel)
+    .bind(model)
+    .bind(candidate_at)
+    .bind(reasons)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn assert_null_candidate_index(pool: &sqlx::PgPool) {
+    let idx_def = scalar(
+        pool,
+        concat!(
+            "SELECT indexdef FROM pg_indexes ",
+            "WHERE schemaname = current_schema() ",
+            "AND tablename = 'pending_confirmations' ",
+            "AND indexname = 'pending_confirmations_null_candidate_idx'",
+        ),
+    )
+    .await;
+    assert!(idx_def.contains("USING btree"), "{idx_def}");
+    assert!(
+        idx_def.contains("channel, model, reasons, id COLLATE"),
+        "{idx_def}"
+    );
+    assert!(idx_def.contains("\"C\""), "{idx_def}");
+    assert!(
+        idx_def.contains("WHERE (candidate_at IS NULL)"),
+        "{idx_def}"
+    );
+}
+
+async fn assert_numeric_suffix_input_validation(store: &PostgresPriceVersions) {
+    let ch = ChannelId("ch-qiniu-1".into());
+    let model = ModelId("*".into());
+    let fetch = [BlockReason::FetchFailed];
+    let cases = [
+        ("", "*", &fetch[..], "p:", "empty"),
+        ("ch-qiniu-1", "", &fetch[..], "p:", "empty"),
+        ("ch-qiniu-1", "*", &fetch[..], "", "empty"),
+        ("ch-qiniu-1", "*", &[], "p:", "empty"),
+        ("ch\0", "*", &fetch[..], "p:", "nul"),
+        ("ch-qiniu-1", "*\0", &fetch[..], "p:", "nul"),
+        ("ch-qiniu-1", "*", &fetch[..], "p\0:", "nul"),
+    ];
+    for (c, m, reasons, prefix, want) in cases {
+        let res = store
+            .has_pending_without_candidate_numeric_suffix(
+                &ChannelId(c.into()),
+                &ModelId(m.into()),
+                reasons,
+                prefix,
+            )
+            .await;
+        assert_err_code(res, want);
+    }
+    assert!(pv_ok(
+        store
+            .has_pending_without_candidate_numeric_suffix(
+                &ch,
+                &model,
+                &fetch,
+                "onboard:fetch:10:ch-qiniu-1:*:",
+            )
+            .await
+    )
+    .expect("valid"));
+}
+
+const NUMERIC_SUFFIX_NEGATIVES: [(&str, &str, &str, Option<i64>, &str); 12] = [
+    (
+        "onboard:fetch:10:ch-qiniu-2:*",
+        "ch-qiniu-2",
+        "*",
+        None,
+        "fetch_failed",
+    ),
+    (
+        "onboard:fetch:10:ch-qiniu-2:*:",
+        "ch-qiniu-2",
+        "*",
+        None,
+        "fetch_failed",
+    ),
+    (
+        "onboard:fetch:10:ch-qiniu-2:*:abc",
+        "ch-qiniu-2",
+        "*",
+        None,
+        "fetch_failed",
+    ),
+    (
+        "onboard:fetch:10:ch-qiniu-2:*:100a",
+        "ch-qiniu-2",
+        "*",
+        None,
+        "fetch_failed",
+    ),
+    (
+        "onboard:fetch:10:ch-qiniu-2:*:a100",
+        "ch-qiniu-2",
+        "*",
+        None,
+        "fetch_failed",
+    ),
+    (
+        "onboard:fetch:10:ch-qiniu-2:*:100:1",
+        "ch-qiniu-2",
+        "*",
+        None,
+        "fetch_failed",
+    ),
+    (
+        "onboard:fetch:10:ch-qiniu-2:*:+100",
+        "ch-qiniu-2",
+        "*",
+        None,
+        "fetch_failed",
+    ),
+    (
+        "onboard:fetch:10:ch-qiniu-2:gpt-5:100",
+        "ch-qiniu-2",
+        "gpt-5",
+        None,
+        "fetch_failed",
+    ),
+    (
+        "onboard:fetch:10:ch-qiniu-2:*:100",
+        "ch-qiniu-2",
+        "*",
+        Some(100),
+        "fetch_failed",
+    ),
+    (
+        "onboard:fetch:10:ch-qiniu-2:*:200",
+        "ch-qiniu-2",
+        "*",
+        None,
+        "mapping_failed",
+    ),
+    (
+        "onboard:fetch:10:ch-qiniu-2:*:300",
+        "ch-other",
+        "*",
+        None,
+        "fetch_failed",
+    ),
+    (
+        "onboard:fetch:10:ch-qiniu-2:*:400",
+        "ch-qiniu-2",
+        "*",
+        None,
+        "fetch_failed,mapping_failed",
+    ),
+];
+
+async fn assert_numeric_suffix_utf8_and_special(store: &PostgresPriceVersions) -> TestResult {
+    let pool = store.pool();
+    let star = ModelId("*".into());
+    let fetch = [BlockReason::FetchFailed];
+    let utf8 = ChannelId("渠".into());
+    insert_raw_pending_with_reason(
+        pool,
+        "onboard:fetch:1:渠:*:7",
+        "渠",
+        "*",
+        None,
+        "fetch_failed",
+    )
+    .await?;
+    assert!(!pv_ok(
+        store
+            .has_pending_without_candidate_numeric_suffix(
+                &utf8,
+                &star,
+                &fetch,
+                "onboard:fetch:3:渠:*:",
+            )
+            .await
+    )?);
+    insert_raw_pending_with_reason(
+        pool,
+        "onboard:fetch:3:渠:*:7",
+        "渠",
+        "*",
+        None,
+        "fetch_failed",
+    )
+    .await?;
+    assert!(pv_ok(
+        store
+            .has_pending_without_candidate_numeric_suffix(
+                &utf8,
+                &star,
+                &fetch,
+                "onboard:fetch:3:渠:*:",
+            )
+            .await
+    )?);
+    insert_raw_pending_with_reason(
+        pool,
+        "onboard:fetch:6:a:b%_\\:*:42",
+        "a:b%_\\",
+        "*",
+        None,
+        "fetch_failed",
+    )
+    .await?;
+    assert!(pv_ok(
+        store
+            .has_pending_without_candidate_numeric_suffix(
+                &ChannelId("a:b%_\\".into()),
+                &star,
+                &fetch,
+                "onboard:fetch:6:a:b%_\\:*:",
+            )
+            .await
+    )?);
+    Ok(())
+}
+
+#[test]
+fn pending_numeric_suffix_matches_only_target_null_candidate_rows() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let pool = store.pool();
+        assert_null_candidate_index(pool).await;
+        for (id, channel, model, candidate_at, reasons) in NUMERIC_SUFFIX_NEGATIVES {
+            insert_raw_pending_with_reason(pool, id, channel, model, candidate_at, reasons).await?;
+        }
+        let star = ModelId("*".into());
+        let fetch = [BlockReason::FetchFailed];
+        let ch2 = ChannelId("ch-qiniu-2".into());
+        assert!(!pv_ok(
+            store
+                .has_pending_without_candidate_numeric_suffix(
+                    &ch2,
+                    &star,
+                    &fetch,
+                    "onboard:fetch:10:ch-qiniu-2:*:",
+                )
+                .await
+        )?);
+        assert!(pv_ok(
+            store
+                .has_pending_without_candidate_numeric_suffix(
+                    &ch2,
+                    &star,
+                    &[BlockReason::FetchFailed, BlockReason::MappingFailed],
+                    "onboard:fetch:10:ch-qiniu-2:*:",
+                )
+                .await
+        )?);
+        insert_raw_pending_with_reason(
+            pool,
+            "onboard:fetch:10:ch-qiniu-1:*:100",
+            "ch-qiniu-1",
+            "*",
+            None,
+            "fetch_failed",
+        )
+        .await?;
+        assert_numeric_suffix_utf8_and_special(&store).await?;
+        assert_numeric_suffix_input_validation(&store).await;
+        Ok(())
+    })
+}
+
+async fn seed_noise_pending_rows(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(concat!(
+        "INSERT INTO pending_confirmations ",
+        "(id, channel, model, candidate_at, created_at, reasons) ",
+        "SELECT 'onboard:price:10:ch-qiniu-1:gpt-' || g::text || ':' || (10000 + g)::text, ",
+        "'ch-qiniu-1', 'gpt-' || g::text, 10000 + g, 10000 + g, 'price_change:input' ",
+        "FROM generate_series(1, 1000) AS g",
+    ))
+    .execute(pool)
+    .await?;
+    sqlx::query(concat!(
+        "INSERT INTO pending_confirmations ",
+        "(id, channel, model, candidate_at, created_at, reasons) ",
+        "SELECT 'onboard:map:10:ch-qiniu-1:unknown-' || g::text, ",
+        "'ch-qiniu-1', 'unknown-' || g::text, NULL, 20000 + g, 'mapping_failed' ",
+        "FROM generate_series(1, 500) AS g",
+    ))
+    .execute(pool)
+    .await?;
+    sqlx::query(concat!(
+        "INSERT INTO pending_confirmations ",
+        "(id, channel, model, candidate_at, created_at, reasons) ",
+        "SELECT 'onboard:fetch:13:ch-noise-' || lpad(g::text, 4, '0') || ':*:100', ",
+        "'ch-noise-' || lpad(g::text, 4, '0'), '*', NULL, 30000 + g, 'fetch_failed' ",
+        "FROM generate_series(1, 500) AS g",
+    ))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[test]
+fn pending_numeric_suffix_query_uses_partial_index_without_seq_scan() -> TestResult {
+    run_pg(async {
+        let store = fresh_store().await?;
+        let pool = store.pool();
+        seed_noise_pending_rows(pool).await?;
+        insert_raw_pending_with_reason(
+            pool,
+            "onboard:fetch:10:ch-qiniu-1:*:100",
+            "ch-qiniu-1",
+            "*",
+            None,
+            "fetch_failed",
+        )
+        .await?;
+        sqlx::query("ANALYZE pending_confirmations")
+            .execute(pool)
+            .await?;
+        let star = ModelId("*".into());
+        let fetch = [BlockReason::FetchFailed];
+        assert!(pv_ok(
+            store
+                .has_pending_without_candidate_numeric_suffix(
+                    &ChannelId("ch-qiniu-1".into()),
+                    &star,
+                    &fetch,
+                    "onboard:fetch:10:ch-qiniu-1:*:",
+                )
+                .await
+        )?);
+        assert!(!pv_ok(
+            store
+                .has_pending_without_candidate_numeric_suffix(
+                    &ChannelId("ch-qiniu-2".into()),
+                    &star,
+                    &fetch,
+                    "onboard:fetch:10:ch-qiniu-2:*:",
+                )
+                .await
+        )?);
+        let explain_sql = format!("EXPLAIN {}", crate::store::SELECT_PENDING_NUMERIC_ID_EXISTS);
+        for channel in ["ch-qiniu-1", "ch-qiniu-2"] {
+            let prefix = format!("onboard:fetch:{}:{channel}:*:", channel.len());
+            let lower = format!("{prefix}0");
+            let upper = format!("{prefix}:");
+            let lines: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(explain_sql.clone()))
+                .bind(channel)
+                .bind("*")
+                .bind("fetch_failed")
+                .bind(&lower)
+                .bind(&upper)
+                .bind(&prefix)
+                .fetch_all(pool)
+                .await?;
+            let plan = lines.join("\n");
+            assert!(
+                plan.contains("pending_confirmations_null_candidate_idx"),
+                "{plan}"
+            );
+            assert!(!plan.contains("Seq Scan"), "{plan}");
+        }
         Ok(())
     })
 }
