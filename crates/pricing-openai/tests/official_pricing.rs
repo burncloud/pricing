@@ -478,3 +478,18 @@ fn standard_ends_only_at_verified_new_document_boundary() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn unexpected_sections_before_fast_pricing_report_the_exact_source_line() {
+    let prefix = format!("{FIXTURE}\n<a id=\"background-completion-windows\"></a>\n\nFast\n");
+    for row in ["# Other", "<aside>", "Prices per 1K tokens.", "| heading |"] {
+        let doc = format!("{prefix}  {row}  \n### Fast pricing data\n");
+        assert_eq!(
+            parse_official_pricing(&doc),
+            Err(ParseError::UnexpectedLine(
+                prefix.lines().count() + 1,
+                row.to_owned()
+            ))
+        );
+    }
+}
