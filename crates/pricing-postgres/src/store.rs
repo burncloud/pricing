@@ -416,7 +416,18 @@ impl PostgresPriceVersions {
         &self,
         version: DiscountVersion,
     ) -> Result<(), PriceVersionError<StoreError>> {
-        let bound = prepare_discount(&version)?;
+        Self::insert_discount_on(&self.pool, &version).await
+    }
+
+    /// 在调用方的事务内同时保存渠道折扣及其授权来源记录。
+    ///
+    /// # Errors
+    /// 与 [`Self::insert_discount`] 相同。外层提交失败时不能确认写入成功。
+    pub async fn insert_discount_on<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        version: &DiscountVersion,
+    ) -> Result<(), PriceVersionError<StoreError>> {
+        let bound = prepare_discount(version)?;
         sqlx::query(INSERT_DISCOUNT)
             .bind(version.id.0.as_str())
             .bind(version.channel.0.as_str())
@@ -426,7 +437,7 @@ impl PostgresPriceVersions {
             .bind(bound.denominator)
             .bind(bound.effective_at)
             .bind(version.origin.0.as_str())
-            .execute(&self.pool)
+            .execute(executor)
             .await
             .map_err(|error| map_insert(error, DISCOUNT_ID, DISCOUNT_AT))?;
         Ok(())
@@ -515,11 +526,23 @@ impl PostgresPriceVersions {
         channel: &ChannelId,
         at: UnixMillis,
     ) -> Result<Vec<SellingPriceVersion>, PriceVersionError<StoreError>> {
+        Self::selling_table_on(&self.pool, channel, at).await
+    }
+
+    /// 通过指定连接读取渠道生效售价，供目录原子发布使用。
+    ///
+    /// # Errors
+    /// 与 [`Self::selling_table_at`] 相同。
+    pub async fn selling_table_on<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        channel: &ChannelId,
+        at: UnixMillis,
+    ) -> Result<Vec<SellingPriceVersion>, PriceVersionError<StoreError>> {
         query_keys(&[&channel.0])?;
         let rows = sqlx::query(SELECT_SELLING_TABLE)
             .bind(channel.0.as_str())
             .bind(query_clock(at)?)
-            .fetch_all(&self.pool)
+            .fetch_all(executor)
             .await
             .map_err(storage)?;
         rows.iter()
