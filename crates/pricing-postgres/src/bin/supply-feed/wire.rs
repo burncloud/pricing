@@ -17,6 +17,8 @@ pub(super) struct Policy {
     scope_model: String,
     key_hex: String,
     max_age_ms: i64,
+    #[serde(default)]
+    mappings: Vec<Binding>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -37,6 +39,9 @@ pub(super) struct Document {
 pub(super) enum Payload {
     Catalog(Catalog),
     Discount(Discount),
+    Openai(Source),
+    Review(Review),
+    Qiniu(Discovery),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -60,7 +65,7 @@ pub(super) struct Page {
 #[serde(deny_unknown_fields)]
 pub(super) struct Route {
     pub model: String,
-    upstream: String,
+    pub upstream: String,
     pub max_output_tokens: i64,
 }
 
@@ -76,6 +81,7 @@ pub(super) struct Verified {
     pub document: Document,
     pub digest: Vec<u8>,
     pub account: Vec<u8>,
+    pub routes: Option<Catalog>,
 }
 
 pub(super) fn valid(id: &str) -> bool {
@@ -136,7 +142,17 @@ impl Policy {
             stream == self.stream && scope == self.scope_model,
             Error::Auth,
         )?;
+        let mut routes = None;
         match &doc.payload {
+            Payload::Openai(v) => check(
+                valid(scope)
+                    && v.effective_ms > 0
+                    && v.effective_ms <= doc.issued_ms
+                    && v.url == pricing_openai::OPENAI_PRICING_URL,
+                Error::Input,
+            )?,
+            Payload::Review(v) => check(valid(scope) && valid(&v.proposal), Error::Input)?,
+            Payload::Qiniu(v) => routes = Some(self.discover(v)?),
             Payload::Catalog(batch) => batch.validate()?,
             Payload::Discount(d) => check(
                 (scope.is_empty() || valid(scope))
@@ -146,8 +162,14 @@ impl Policy {
                 Error::Input,
             )?,
         }
-        let digest = Sha256::digest(serde_json::to_vec(&doc).map_err(|_| Error::Input)?).to_vec();
+        let mut hash = Sha256::new();
+        hash.update(serde_json::to_vec(&doc).map_err(|_| Error::Input)?);
+        if let Some(ref bindings) = routes {
+            hash.update(serde_json::to_vec(bindings).map_err(|_| Error::Input)?);
+        }
+        let digest = hash.finalize().to_vec();
         Ok(Verified {
+            routes,
             document: doc,
             digest,
             account,
@@ -158,6 +180,9 @@ impl Policy {
 impl Payload {
     pub fn stream(&self) -> (&'static str, &str) {
         match self {
+            Self::Openai(v) => ("openai", &v.model),
+            Self::Review(v) => ("review", &v.model),
+            Self::Qiniu(_) => ("qiniu", ""),
             Self::Catalog(_) => ("catalog", ""),
             Self::Discount(d) => ("discount", &d.scope_model),
         }
@@ -193,6 +218,83 @@ impl Catalog {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Source {
+    pub model: String,
+    pub effective_ms: i64,
+    pub markdown: String,
+    pub url: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Review {
+    pub model: String,
+    pub proposal: String,
+    pub approve: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    model: String,
+    upstream: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Discovery {
+    raw: String,
+    total: usize,
+    success: bool,
+    complete: bool,
+}
+
+impl Policy {
+    fn discover(&self, snapshot: &Discovery) -> Result<Catalog, Error> {
+        check(snapshot.complete && snapshot.success, Error::Input)?;
+        let list =
+            pricing_qiniu::parse_qiniu_model_list(&snapshot.raw).map_err(|_| Error::Input)?;
+        check(list.len() == snapshot.total, Error::Input)?;
+        let mut aliases = std::collections::BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for name in &self.mappings {
+            check(
+                valid(&name.model)
+                    && valid(&name.upstream)
+                    && seen.insert(&name.model)
+                    && aliases
+                        .insert(name.upstream.as_str(), &name.model)
+                        .is_none(),
+                Error::Auth,
+            )?;
+        }
+        let mut routes = Vec::new();
+        for item in list.entries() {
+            if item.service_status == pricing_qiniu::QiniuServiceStatus::Unavailable {
+                continue;
+            }
+            let upstream = item.id.as_str();
+            let model = aliases.get(upstream).ok_or(Error::Auth)?;
+            let limit = item.max_output_tokens.get();
+            check(limit > 0, Error::Input)?;
+            routes.push(Route {
+                model: (*model).clone(),
+                upstream: upstream.to_owned(),
+                max_output_tokens: i64::try_from(limit).map_err(|_| Error::Input)?,
+            });
+        }
+        Ok(Catalog {
+            success: true,
+            complete: true,
+            total: routes.len(),
+            page_count: 1,
+            pages: vec![Page { number: 1, routes }],
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +308,7 @@ mod tests {
             scope_model: String::new(),
             key_hex: "a0".repeat(32),
             max_age_ms: 100,
+            mappings: Vec::new(),
         }
     }
 

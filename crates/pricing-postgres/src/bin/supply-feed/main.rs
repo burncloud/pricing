@@ -1,6 +1,8 @@
 //! 校验来自受信来源的单份目录或采购折扣，在业务库内原子发布。
 
+mod price;
 mod publish;
+mod trace;
 mod wire;
 
 use std::io::{Read, Write};
@@ -49,10 +51,42 @@ fn read(input: impl Read, limit: u64) -> Result<Vec<u8>, Error> {
 
 async fn run() -> Result<serde_json::Value, Error> {
     let mut args = std::env::args_os().skip(1);
+    if args.len() == 3 {
+        check(
+            args.next().is_some_and(|mode| mode == "--watch"),
+            Error::Input,
+        )?;
+        let policy = args.next().ok_or(Error::Input)?;
+        let path = args.next().ok_or(Error::Input)?;
+        let db = std::env::var("DATABASE_URL").map_err(|_| Error::Database)?;
+        check(!db.is_empty(), Error::Database)?;
+        let pool = PgPool::connect(&db).await?;
+        loop {
+            let tick = async {
+                let policy = wire::Policy::open(std::path::Path::new(&policy))?;
+                check(
+                    std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()),
+                    Error::Input,
+                )?;
+                let file = std::fs::File::open(&path).map_err(|_| Error::Input)?;
+                let verified = policy.verify(&read(file, 4 * 1024 * 1024)?)?;
+                publish::apply(&pool, verified).await
+            };
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), tick).await;
+            let output = match result {
+                Ok(Ok(value)) => value,
+                Ok(Err(err)) => serde_json::json!({"error":err.to_string()}),
+                Err(_) => serde_json::json!({"error":"timeout, verify commit"}),
+            };
+            writeln!(std::io::stdout().lock(), "{output}").map_err(|_| Error::Database)?;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
     let (Some(path), None) = (args.next(), args.next()) else {
         return Err(Error::Input);
     };
-    let update = if path == "--migrate" {
+    let query = path == "--trace" || path == "--at";
+    let update = if path == "--migrate" || query {
         None
     } else {
         let policy = wire::Policy::open(std::path::Path::new(&path))?;
@@ -61,16 +95,35 @@ async fn run() -> Result<serde_json::Value, Error> {
     let db = std::env::var("DATABASE_URL").map_err(|_| Error::Database)?;
     check(!db.is_empty(), Error::Database)?;
     let pool = PgPool::connect(&db).await?;
-    if let Some(update) = update {
+    if query {
+        let bytes = read(std::io::stdin().lock(), 8192)?;
+        trace::query(&pool, &bytes, path == "--trace").await
+    } else if let Some(update) = update {
         publish::apply(&pool, update).await
     } else {
-        let mut migrations = Migrator::with_migrations(vec![Migration::new(
-            1,
-            "signed_feed".into(),
-            MigrationType::Simple,
-            include_str!("migrations/0001_signed_feed.sql").into_sql_str(),
-            false,
-        )]);
+        let mut migrations = Migrator::with_migrations(vec![
+            Migration::new(
+                1,
+                "signed_feed".into(),
+                MigrationType::Simple,
+                include_str!("migrations/0001_signed_feed.sql").into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                2,
+                "publication".into(),
+                MigrationType::Simple,
+                include_str!("migrations/0002_publication.sql").into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                3,
+                "catalog_kind".into(),
+                MigrationType::Simple,
+                include_str!("migrations/0003_catalog_kind.sql").into_sql_str(),
+                false,
+            ),
+        ]);
         migrations.dangerous_set_table_name("_pricing_feed_sqlx_migrations");
         migrations.run(&pool).await.map_err(|_| Error::Database)?;
         Ok(serde_json::json!({"migrated":true}))
