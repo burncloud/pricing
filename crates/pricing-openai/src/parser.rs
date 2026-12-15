@@ -205,6 +205,7 @@ pub fn parse_official_pricing(
     let mut lines = markdown.lines().enumerate().peekable();
     locate_standard(&mut lines)?;
     let (mut prices, mut tables) = (BTreeMap::new(), 0_usize);
+    let mut shapes = Vec::new();
     while let Some((idx, raw)) = lines.next() {
         let (line, trimmed) = (idx + 1, raw.trim());
         if trimmed.is_empty() {
@@ -213,12 +214,36 @@ pub fn parse_official_pricing(
         if trimmed == "Batch" && tables > 0 {
             break;
         }
+        if trimmed == r#"<a id="background-completion-windows"></a>"# {
+            if shapes.as_slice() != [true, false] {
+                return Err(ParseError::MissingSection(
+                    "tiered and simple Standard tables",
+                ));
+            }
+            let mut fast = false;
+            for (num, row) in lines.by_ref() {
+                match row.trim() {
+                    "Fast" => fast = true,
+                    "### Fast pricing data" if fast => return Ok(prices),
+                    s if s.contains('|')
+                        || s.starts_with('#')
+                        || s.starts_with('<')
+                        || s.starts_with("Prices per ") =>
+                    {
+                        return Err(ParseError::UnexpectedLine(num + 1, s.to_owned()))
+                    }
+                    _ => {}
+                }
+            }
+            return Err(ParseError::MissingSection("### Fast pricing data"));
+        }
         let headers = split_row(trimmed, line)?;
         let schema = if headers.iter().copied().any(is_tiered) {
             Schema::Tiered(map_cols(&headers, TIERED_COLS, line)?)
         } else {
             Schema::Simple(map_cols(&headers, SIMPLE_COLS, line)?)
         };
+        shapes.push(matches!(schema, Schema::Tiered(_)));
         let Some((si, sr)) = lines.next() else {
             return Err(ParseError::UnexpectedLine(line, String::new()));
         };
