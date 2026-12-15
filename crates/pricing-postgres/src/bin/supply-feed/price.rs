@@ -104,6 +104,13 @@ async fn official(db: &mut PgConnection, input: &Source, p: TokenPrices) -> Resu
     Ok(id)
 }
 
+fn valid_terms(authorized: bool, n: i64, d: i64) -> bool {
+    authorized && n > 0 && n <= d
+}
+fn previous_sale(currency: &str, at: i64, now: i64) -> bool {
+    currency == "USD" && at < now
+}
+
 async fn terms(
     db: &mut PgConnection,
     channel: &str,
@@ -118,7 +125,7 @@ async fn terms(
         WHERE f.channel=$1 AND f.stream='discount' AND f.account_sha256=sha256(convert_to(r.account,'UTF8'))
           AND ('feed:'||encode(f.document_sha256,'hex'))=$2)")
         .bind(channel).bind(&id).fetch_one(db).await?;
-    check(authorized && n > 0 && n <= d, Error::Price)?;
+    check(valid_terms(authorized, n, d), Error::Price)?;
     Ok((
         id,
         DiscountRatio {
@@ -140,7 +147,7 @@ async fn current(
     let Some((currency, i, c, o, at)) = row else {
         return Ok(None);
     };
-    check(currency == "USD" && at < now, Error::Conflict)?;
+    check(previous_sale(&currency, at, now), Error::Conflict)?;
     let m = |n: i64| Money {
         currency: Currency::Usd,
         minor_units: n.cast_unsigned(),
@@ -287,6 +294,16 @@ async fn decide(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discount_and_previous_sale_limits() {
+        assert!(valid_terms(true, 1, 1));
+        assert!(!valid_terms(false, 1, 1));
+        assert!(!valid_terms(true, 0, 1));
+        assert!(!valid_terms(true, 2, 1));
+        assert!(previous_sale("USD", 1, 2));
+        assert!(!previous_sale("USD", 2, 2));
+        assert!(!previous_sale("CNY", 1, 2));
+    }
     #[test]
     fn t0045_actual_channel_cost_plus_five_percent() {
         let money = |n| Money {

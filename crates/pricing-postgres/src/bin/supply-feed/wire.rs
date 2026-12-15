@@ -362,3 +362,11 @@ mod tests {
         assert!(p.verify(&sign(payload)).is_err());
     }
 }
+
+#[test]
+fn identifier_rejects_each_invalid_shape() {
+    for id in ["", " leading", "trailing ", "a\nb", &"a".repeat(257)] {
+        assert!(!valid(id));
+    }
+    assert!(valid(&"a".repeat(256)));
+}
