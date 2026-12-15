@@ -16,10 +16,22 @@ async fn clock(db: &mut PgConnection, doc: &Document) -> Result<i64, Error> {
             .fetch_one(db)
             .await?;
     check(
-        doc.issued_ms <= now && now < doc.expires_ms,
+        in_window(doc.issued_ms, now, doc.expires_ms),
         Error::Conflict,
     )?;
     Ok(now)
+}
+
+fn in_window(start: i64, now: i64, end: i64) -> bool {
+    (start..end).contains(&now)
+}
+
+#[test]
+fn validity_window_is_half_open() {
+    assert!(!in_window(2, 1, 5));
+    assert!(in_window(2, 2, 5));
+    assert!(in_window(2, 4, 5));
+    assert!(!in_window(2, 5, 5));
 }
 
 async fn replay(db: &mut PgConnection, update: &Verified) -> Result<bool, Error> {
@@ -195,8 +207,9 @@ async fn catalog(
     .bind(&doc.channel)
     .fetch_all(db)
     .await?;
+    check(changes >= 0, Error::Database)?;
     check(
-        changes >= 0 && rows.into_iter().collect::<BTreeMap<_, _>>() == expected,
+        rows.into_iter().collect::<BTreeMap<_, _>>() == expected,
         Error::Database,
     )?;
     Ok(changes)

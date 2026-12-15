@@ -47,6 +47,8 @@ fn read(input: impl Read, limit: u64) -> Result<Vec<u8>, Error> {
     Ok(data)
 }
 
+const INPUT_LIMIT: u64 = 4_194_304;
+
 async fn run() -> Result<serde_json::Value, Error> {
     let mut args = std::env::args_os().skip(1);
     let (Some(path), None) = (args.next(), args.next()) else {
@@ -56,7 +58,7 @@ async fn run() -> Result<serde_json::Value, Error> {
         None
     } else {
         let policy = wire::Policy::open(std::path::Path::new(&path))?;
-        Some(policy.verify(&read(std::io::stdin().lock(), 4 * 1024 * 1024)?)?)
+        Some(policy.verify(&read(std::io::stdin().lock(), INPUT_LIMIT)?)?)
     };
     let db = std::env::var("DATABASE_URL").map_err(|_| Error::Database)?;
     check(!db.is_empty(), Error::Database)?;
@@ -93,4 +95,10 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[test]
+fn input_limit_counts_bytes_without_silently_truncating() {
+    assert_eq!(read(&b"abcd"[..], 4).unwrap(), b"abcd");
+    assert!(matches!(read(&b"abcde"[..], 4), Err(Error::Input)));
 }
