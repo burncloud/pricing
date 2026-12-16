@@ -212,10 +212,6 @@ pub enum BlockReason {
     ZeroPrice {
         kind: PriceKind,
     },
-    UnsupportedCurrency {
-        kind: PriceKind,
-        currency: Currency,
-    },
     CurrencyMismatch {
         kind: PriceKind,
         previous: Currency,
@@ -236,6 +232,10 @@ pub enum BlockReason {
         previous: u64,
         current: u64,
         threshold: ChangeThreshold,
+    },
+    UnsupportedCurrency {
+        kind: PriceKind,
+        currency: Currency,
     },
 }
 

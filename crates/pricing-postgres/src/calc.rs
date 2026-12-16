@@ -25,13 +25,13 @@ pub enum CalcError {
     ZeroSellingPrice,
     #[error("官网价三类单价的币种不一致")]
     MixedCurrency,
-    /// 不支持的官网价币种。
-    #[error("不支持的官网价币种：{0:?}")]
-    UnsupportedCurrency(Currency),
     #[error("售价计算溢出")]
     Overflow,
     #[error("售价低于进价")]
     BelowCost,
+    /// 不支持的官网价币种。
+    #[error("不支持的官网价币种：{0:?}")]
+    UnsupportedCurrency(Currency),
 }
 
 /// 售价 = 官网 token 单价 × 渠道售价系数；进价 = 官网单价 × 渠道折扣；售价低于进价拒绝。
