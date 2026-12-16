@@ -21,6 +21,18 @@ use crate::{
     MIGRATIONS_TABLE, NO_DISCOUNT_VERSION_ID, REASON_DELISTED, REASON_LISTED,
 };
 
+const fn millis(value: u64) -> UnixMillis {
+    UnixMillis(value)
+}
+
+fn channel_id(name: &str) -> ChannelId {
+    ChannelId(name.into())
+}
+
+fn mid(name: &str) -> ModelId {
+    ModelId(name.into())
+}
+
 fn block(future: impl Future<Output = ()>) {
     tokio::runtime::Builder::new_multi_thread()
         .enable_io()
@@ -77,13 +89,13 @@ pub(crate) async fn drive_rejections(
 fn discount(id: &str, scope: DiscountScope, at: u64, numerator: u64) -> DiscountVersion {
     DiscountVersion {
         id: DiscountVersionId(id.into()),
-        channel: ChannelId("qiniu".into()),
+        channel: channel_id("qiniu"),
         scope,
         ratio: DiscountRatio {
             numerator,
             denominator: 10,
         },
-        effective_at: UnixMillis(at),
+        effective_at: millis(at),
         origin: VersionOrigin("page".into()),
     }
 }
@@ -138,43 +150,37 @@ async fn count(pool: &sqlx::PgPool, table: &str) -> i64 {
 fn discount_scopes_do_not_fall_back_and_reject_bad_input() {
     block(async {
         let store = fresh().await;
-        let model = DiscountScope::Model(ModelId("gpt-4o-mini".into()));
+        let model = DiscountScope::Model(mid("gpt-4o-mini"));
         let only_model = discount("d-model", model.clone(), 100, 9);
         let channel = only_model.channel.clone();
         store.insert_discount(only_model).await.expect("model");
         expect_code(
             store
-                .discount_at(&channel, &DiscountScope::Channel, UnixMillis(100))
+                .discount_at(&channel, &DiscountScope::Channel, millis(100))
                 .await,
             "none",
         );
         let whole = discount("d-channel", DiscountScope::Channel, 40, 8);
         store.insert_discount(whole.clone()).await.expect("channel");
         expect_code(
-            store.discount_at(&channel, &model, UnixMillis(80)).await,
+            store.discount_at(&channel, &model, millis(80)).await,
             "none",
         );
         assert_eq!(
             store
-                .discount_at(&channel, &DiscountScope::Channel, UnixMillis(80))
+                .discount_at(&channel, &DiscountScope::Channel, millis(80))
                 .await
                 .expect("channel row"),
             whole
         );
         expect_code(
             store
-                .discount_at(
-                    &ChannelId(String::new()),
-                    &DiscountScope::Channel,
-                    UnixMillis(80),
-                )
+                .discount_at(&channel_id(""), &DiscountScope::Channel, millis(80))
                 .await,
             "empty",
         );
         expect_code(
-            store
-                .discount_at(&channel, &model, UnixMillis(u64::MAX))
-                .await,
+            store.discount_at(&channel, &model, millis(u64::MAX)).await,
             "none",
         );
         let mut empty_id = discount("d", model, 1, 1);
@@ -210,11 +216,11 @@ fn prices(currency: Currency, input: u64, cached: u64, output: u64) -> TokenPric
 fn selling(id: &str, at: u64, prices: TokenPrices) -> SellingPriceVersion {
     SellingPriceVersion {
         id: SellingPriceVersionId(id.into()),
-        channel: ChannelId("qiniu".into()),
-        model: ModelId("gpt-4o-mini".into()),
+        channel: channel_id("qiniu"),
+        model: mid("gpt-4o-mini"),
         cost: prices,
         selling: prices,
-        effective_at: UnixMillis(at),
+        effective_at: millis(at),
         official: OfficialPriceVersionId("missing-official".into()),
         discount: DiscountVersionId("missing-discount".into()),
     }
@@ -229,13 +235,10 @@ fn selling_follows_time_and_rejects_bad_input() {
         PriceVersions::insert_selling(&store, early.clone())
             .await
             .expect("trait");
-        expect_code(
-            store.selling_at(&channel, &model, UnixMillis(99)).await,
-            "none",
-        );
+        expect_code(store.selling_at(&channel, &model, millis(99)).await, "none");
         assert_eq!(
             store
-                .selling_at(&channel, &model, UnixMillis(150))
+                .selling_at(&channel, &model, millis(150))
                 .await
                 .expect("150"),
             early
@@ -244,24 +247,18 @@ fn selling_follows_time_and_rejects_bad_input() {
         store.insert_selling(later.clone()).await.expect("later");
         assert_eq!(
             store
-                .selling_at(&channel, &model, UnixMillis(200))
+                .selling_at(&channel, &model, millis(200))
                 .await
                 .expect("200"),
             later
         );
         expect_code(
-            store
-                .selling_at(&ChannelId(String::new()), &model, UnixMillis(200))
-                .await,
+            store.selling_at(&channel_id(""), &model, millis(200)).await,
             "empty",
         );
         expect_code(
             store
-                .selling_at(
-                    &ChannelId(String::new()),
-                    &ModelId(String::new()),
-                    UnixMillis(200),
-                )
+                .selling_at(&channel_id(""), &mid(""), millis(200))
                 .await,
             "none",
         );
@@ -275,13 +272,13 @@ fn selling_rejections_do_not_write() {
         let mut empty_id = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
         empty_id.id = SellingPriceVersionId(String::new());
         let mut empty_channel = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
-        empty_channel.channel = ChannelId(String::new());
+        empty_channel.channel = channel_id("");
         let mut empty_model = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
-        empty_model.model = ModelId(String::new());
+        empty_model.model = mid("");
         let mut mixed = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
         mixed.selling.output.currency = Currency::Cny;
         let mut clock = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
-        clock.effective_at = UnixMillis(u64::MAX);
+        clock.effective_at = millis(u64::MAX);
         let mut minor = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
         minor.selling.input.minor_units = above_i64();
         let mut empty_official = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
@@ -339,7 +336,7 @@ fn selling_rejections_do_not_write() {
         store.insert_selling(row.clone()).await.expect("row");
         expect_code(
             store
-                .selling_at(&row.channel, &row.model, UnixMillis(u64::MAX))
+                .selling_at(&row.channel, &row.model, millis(u64::MAX))
                 .await,
             "none",
         );
@@ -350,9 +347,9 @@ fn official(id: &str, at: u64, prices: TokenPrices) -> OfficialPriceVersion {
     OfficialPriceVersion {
         id: OfficialPriceVersionId(id.into()),
         platform: PlatformId("openai".into()),
-        model: ModelId("gpt-4o-mini".into()),
+        model: mid("gpt-4o-mini"),
         prices,
-        effective_at: UnixMillis(at),
+        effective_at: millis(at),
         origin: VersionOrigin("page".into()),
     }
 }
@@ -475,12 +472,12 @@ fn official_query_time_and_empty_keys() {
         let (platform, model) = (early.platform.clone(), early.model.clone());
         store.insert_official(early.clone()).await.expect("early");
         expect_code(
-            store.official_at(&platform, &model, UnixMillis(99)).await,
+            store.official_at(&platform, &model, millis(99)).await,
             "none",
         );
         assert_eq!(
             store
-                .official_at(&platform, &model, UnixMillis(150))
+                .official_at(&platform, &model, millis(150))
                 .await
                 .expect("150"),
             early
@@ -493,33 +490,29 @@ fn official_query_time_and_empty_keys() {
             .expect("backfill");
         assert_eq!(
             store
-                .official_at(&platform, &model, UnixMillis(200))
+                .official_at(&platform, &model, millis(200))
                 .await
                 .expect("kept"),
             later
         );
         expect_code(
             store
-                .official_at(&PlatformId(String::new()), &model, UnixMillis(200))
+                .official_at(&PlatformId(String::new()), &model, millis(200))
                 .await,
             "empty",
         );
         expect_code(
             store
-                .official_at(
-                    &PlatformId(String::new()),
-                    &ModelId("m\0".into()),
-                    UnixMillis(200),
-                )
+                .official_at(&PlatformId(String::new()), &mid("m\0"), millis(200))
                 .await,
             "none",
         );
         expect_code(
             store
                 .discount_at(
-                    &ChannelId(String::new()),
-                    &DiscountScope::Model(ModelId("gpt-4o-mini".into())),
-                    UnixMillis(200),
+                    &channel_id(""),
+                    &DiscountScope::Model(mid("gpt-4o-mini")),
+                    millis(200),
                 )
                 .await,
             "empty",
@@ -536,24 +529,20 @@ fn official_rejections_and_blank_text_are_corrupt() {
         store.insert_official(row).await.expect("insert");
         expect_code(
             store
-                .official_at(&PlatformId("OpenAI".into()), &model, UnixMillis(100))
+                .official_at(&PlatformId("OpenAI".into()), &model, millis(100))
                 .await,
             "none",
         );
         expect_code(
             store
-                .discount_at(
-                    &ChannelId(String::new()),
-                    &DiscountScope::Model(ModelId(String::new())),
-                    UnixMillis(100),
-                )
+                .discount_at(&channel_id(""), &DiscountScope::Model(mid("")), millis(100))
                 .await,
             "none",
         );
         let mut empty_id = official("o", 1, prices(Currency::Usd, 1, 0, 1));
         empty_id.id = OfficialPriceVersionId(String::new());
         let mut clock = official("o", 1, prices(Currency::Usd, 1, 0, 1));
-        clock.effective_at = UnixMillis(u64::MAX);
+        clock.effective_at = millis(u64::MAX);
         drive_rejections(
             &store,
             "official_price_versions",
@@ -614,7 +603,7 @@ fn official_rejections_and_blank_text_are_corrupt() {
             .await
             .expect("blank");
         expect_code(
-            store.official_at(&platform, &model, UnixMillis(100)).await,
+            store.official_at(&platform, &model, millis(100)).await,
             "corrupt",
         );
     });
@@ -630,11 +619,11 @@ fn official_constraint_names_and_one_concurrent_winner() {
         same_time.id = OfficialPriceVersionId("o-other".into());
         expect_code(store.insert_official(same_time).await, "duplicate");
         let mut same_id = row.clone();
-        same_id.effective_at = UnixMillis(180);
+        same_id.effective_at = millis(180);
         expect_code(store.insert_official(same_id).await, "id");
         assert_eq!(
             store
-                .official_at(&row.platform, &row.model, UnixMillis(100))
+                .official_at(&row.platform, &row.model, millis(100))
                 .await
                 .expect("kept"),
             row
@@ -646,7 +635,7 @@ fn official_constraint_names_and_one_concurrent_winner() {
         expect_code(store.insert_official(row.clone()).await, "database");
         expect_code(
             store
-                .official_at(&row.platform, &row.model, UnixMillis(100))
+                .official_at(&row.platform, &row.model, millis(100))
                 .await,
             "database",
         );
@@ -719,7 +708,7 @@ fn timelines_include_exact_later_and_backfill() {
         store.insert_official(early.clone()).await.expect("early");
         assert_eq!(
             store
-                .official_at(&platform, &model, UnixMillis(100))
+                .official_at(&platform, &model, millis(100))
                 .await
                 .expect("100"),
             early
@@ -728,7 +717,7 @@ fn timelines_include_exact_later_and_backfill() {
         store.insert_official(later.clone()).await.expect("later");
         assert_eq!(
             store
-                .official_at(&platform, &model, UnixMillis(10_000))
+                .official_at(&platform, &model, millis(10_000))
                 .await
                 .expect("future"),
             later
@@ -737,14 +726,14 @@ fn timelines_include_exact_later_and_backfill() {
         store.insert_official(back.clone()).await.expect("back");
         assert_eq!(
             store
-                .official_at(&platform, &model, UnixMillis(50))
+                .official_at(&platform, &model, millis(50))
                 .await
                 .expect("50"),
             back
         );
         assert_eq!(
             store
-                .official_at(&platform, &model, UnixMillis(200))
+                .official_at(&platform, &model, millis(200))
                 .await
                 .expect("kept"),
             later
@@ -756,24 +745,24 @@ fn timelines_include_exact_later_and_backfill() {
 fn discount_and_selling_timelines() {
     block(async {
         let store = fresh().await;
-        let scope = DiscountScope::Model(ModelId("gpt-4o-mini".into()));
+        let scope = DiscountScope::Model(mid("gpt-4o-mini"));
         let d_early = discount("d-100", scope.clone(), 100, 9);
         let channel = d_early.channel.clone();
         store.insert_discount(d_early.clone()).await.expect("d");
         assert_eq!(
             store
-                .discount_at(&channel, &scope, UnixMillis(100))
+                .discount_at(&channel, &scope, millis(100))
                 .await
                 .expect("d100"),
             d_early
         );
         expect_code(
-            store.discount_at(&channel, &scope, UnixMillis(99)).await,
+            store.discount_at(&channel, &scope, millis(99)).await,
             "none",
         );
         assert_eq!(
             store
-                .discount_at(&channel, &scope, UnixMillis(150))
+                .discount_at(&channel, &scope, millis(150))
                 .await
                 .expect("d150"),
             d_early
@@ -785,7 +774,7 @@ fn discount_and_selling_timelines() {
             .expect("d later");
         assert_eq!(
             store
-                .discount_at(&channel, &scope, UnixMillis(10_000))
+                .discount_at(&channel, &scope, millis(10_000))
                 .await
                 .expect("d future"),
             d_later
@@ -794,7 +783,7 @@ fn discount_and_selling_timelines() {
         store.insert_discount(d_back.clone()).await.expect("d back");
         assert_eq!(
             store
-                .discount_at(&channel, &scope, UnixMillis(50))
+                .discount_at(&channel, &scope, millis(50))
                 .await
                 .expect("d50"),
             d_back
@@ -803,7 +792,7 @@ fn discount_and_selling_timelines() {
         store.insert_selling(sold.clone()).await.expect("sold");
         assert_eq!(
             store
-                .selling_at(&sold.channel, &sold.model, UnixMillis(100))
+                .selling_at(&sold.channel, &sold.model, millis(100))
                 .await
                 .expect("s100"),
             sold
@@ -815,7 +804,7 @@ fn discount_and_selling_timelines() {
             .expect("sold later");
         assert_eq!(
             store
-                .selling_at(&sold.channel, &sold.model, UnixMillis(10_000))
+                .selling_at(&sold.channel, &sold.model, millis(10_000))
                 .await
                 .expect("s future"),
             sold_later
@@ -827,14 +816,14 @@ fn discount_and_selling_timelines() {
             .expect("sold back");
         assert_eq!(
             store
-                .selling_at(&sold.channel, &sold.model, UnixMillis(50))
+                .selling_at(&sold.channel, &sold.model, millis(50))
                 .await
                 .expect("s50"),
             sold_back
         );
         assert_eq!(
             store
-                .selling_at(&sold.channel, &sold.model, UnixMillis(200))
+                .selling_at(&sold.channel, &sold.model, millis(200))
                 .await
                 .expect("s kept"),
             sold_later
@@ -852,16 +841,16 @@ fn duplicate_keys_keep_each_original_row() {
         same_time.id = OfficialPriceVersionId("o-other".into());
         expect_code(store.insert_official(same_time).await, "duplicate");
         let mut same_id = row.clone();
-        same_id.effective_at = UnixMillis(180);
+        same_id.effective_at = millis(180);
         expect_code(store.insert_official(same_id).await, "id");
         assert_eq!(
             store
-                .official_at(&row.platform, &row.model, UnixMillis(100))
+                .official_at(&row.platform, &row.model, millis(100))
                 .await
                 .expect("o"),
             row
         );
-        let scope = DiscountScope::Model(ModelId("gpt-4o-mini".into()));
+        let scope = DiscountScope::Model(mid("gpt-4o-mini"));
         let discount_row = discount("d-100", scope.clone(), 100, 9);
         store
             .insert_discount(discount_row.clone())
@@ -871,11 +860,11 @@ fn duplicate_keys_keep_each_original_row() {
         discount_time.id = DiscountVersionId("d-other".into());
         expect_code(store.insert_discount(discount_time).await, "duplicate");
         let mut discount_id = discount_row.clone();
-        discount_id.effective_at = UnixMillis(180);
+        discount_id.effective_at = millis(180);
         expect_code(store.insert_discount(discount_id).await, "id");
         assert_eq!(
             store
-                .discount_at(&discount_row.channel, &scope, UnixMillis(100))
+                .discount_at(&discount_row.channel, &scope, millis(100))
                 .await
                 .expect("d"),
             discount_row
@@ -886,11 +875,11 @@ fn duplicate_keys_keep_each_original_row() {
         sold_time.id = SellingPriceVersionId("s-other".into());
         expect_code(store.insert_selling(sold_time).await, "duplicate");
         let mut sold_id = sold.clone();
-        sold_id.effective_at = UnixMillis(180);
+        sold_id.effective_at = millis(180);
         expect_code(store.insert_selling(sold_id).await, "id");
         assert_eq!(
             store
-                .selling_at(&sold.channel, &sold.model, UnixMillis(100))
+                .selling_at(&sold.channel, &sold.model, millis(100))
                 .await
                 .expect("s"),
             sold
@@ -907,7 +896,7 @@ fn mutations_on_all_tables_are_rejected() {
         reject_table(store.pool(), "official_price_versions", "o-100").await;
         assert_eq!(
             store
-                .official_at(&row.platform, &row.model, UnixMillis(100))
+                .official_at(&row.platform, &row.model, millis(100))
                 .await
                 .expect("o"),
             row
@@ -921,7 +910,7 @@ fn mutations_on_all_tables_are_rejected() {
         reject_table(store.pool(), "discount_versions", "d-100").await;
         assert_eq!(
             store
-                .discount_at(&discount_row.channel, &scope, UnixMillis(100))
+                .discount_at(&discount_row.channel, &scope, millis(100))
                 .await
                 .expect("d"),
             discount_row
@@ -931,7 +920,7 @@ fn mutations_on_all_tables_are_rejected() {
         reject_table(store.pool(), "selling_price_versions", "s-100").await;
         assert_eq!(
             store
-                .selling_at(&sold.channel, &sold.model, UnixMillis(100))
+                .selling_at(&sold.channel, &sold.model, millis(100))
                 .await
                 .expect("s"),
             sold
@@ -950,7 +939,7 @@ fn nul_mixed_currency_and_single_nul_key() {
         let mut mixed = official("o", 1, prices(Currency::Usd, 1, 0, 1));
         mixed.prices.output.currency = Currency::Cny;
         let mut nul_channel = discount("d", DiscountScope::Channel, 1, 1);
-        nul_channel.channel = ChannelId("q\0".into());
+        nul_channel.channel = channel_id("q\0");
         drive_rejections(
             &store,
             "official_price_versions",
@@ -977,22 +966,22 @@ fn nul_mixed_currency_and_single_nul_key() {
         .await;
         expect_code(
             store
-                .official_at(&PlatformId("open\0ai".into()), &row.model, UnixMillis(100))
+                .official_at(&PlatformId("open\0ai".into()), &row.model, millis(100))
                 .await,
             "none",
         );
         expect_code(
             store
-                .selling_at(&ChannelId("qi\0".into()), &row.model, UnixMillis(100))
+                .selling_at(&channel_id("qi\0"), &row.model, millis(100))
                 .await,
             "none",
         );
         expect_code(
             store
                 .discount_at(
-                    &ChannelId("qi\0".into()),
-                    &DiscountScope::Model(ModelId("gpt-4o-mini".into())),
-                    UnixMillis(100),
+                    &channel_id("qi\0"),
+                    &DiscountScope::Model(mid("gpt-4o-mini")),
+                    millis(100),
                 )
                 .await,
             "none",
@@ -1034,7 +1023,7 @@ fn corrupt_currency_is_not_a_price() {
             .expect("eur");
         expect_code(
             store
-                .official_at(&row.platform, &row.model, UnixMillis(100))
+                .official_at(&row.platform, &row.model, millis(100))
                 .await,
             "corrupt",
         );
@@ -1048,7 +1037,7 @@ async fn official_row(
     at: u64,
 ) -> OfficialPriceVersion {
     store
-        .official_at(platform, model, UnixMillis(at))
+        .official_at(platform, model, millis(at))
         .await
         .expect("row")
 }
@@ -1060,7 +1049,7 @@ async fn discount_row(
     at: u64,
 ) -> DiscountVersion {
     store
-        .discount_at(channel, scope, UnixMillis(at))
+        .discount_at(channel, scope, millis(at))
         .await
         .expect("row")
 }
@@ -1072,7 +1061,7 @@ async fn selling_row(
     at: u64,
 ) -> SellingPriceVersion {
     store
-        .selling_at(channel, model, UnixMillis(at))
+        .selling_at(channel, model, millis(at))
         .await
         .expect("row")
 }
@@ -1082,11 +1071,11 @@ fn discount_rejections_cover_bounds_and_zero_denominator() {
     block(async {
         let store = fresh().await;
         let mut empty_channel = discount("d", DiscountScope::Channel, 1, 1);
-        empty_channel.channel = ChannelId(String::new());
+        empty_channel.channel = channel_id("");
         let mut empty_origin = discount("d", DiscountScope::Channel, 1, 1);
         empty_origin.origin = VersionOrigin(String::new());
         let mut clock = discount("d", DiscountScope::Channel, 1, 1);
-        clock.effective_at = UnixMillis(u64::MAX);
+        clock.effective_at = millis(u64::MAX);
         let mut minor = discount("d", DiscountScope::Channel, 1, 1);
         minor.ratio.numerator = above_i64();
         let mut zero = discount("d", DiscountScope::Channel, 1, 1);
@@ -1134,17 +1123,17 @@ fn official_and_discount_text_fields_reject_nul() {
         let mut official_platform = official("o", 1, prices(Currency::Usd, 1, 0, 1));
         official_platform.platform = PlatformId("p\0".into());
         let mut official_model = official("o", 1, prices(Currency::Usd, 1, 0, 1));
-        official_model.model = ModelId("m\0".into());
+        official_model.model = mid("m\0");
         let mut official_origin = official("o", 1, prices(Currency::Usd, 1, 0, 1));
         official_origin.origin = VersionOrigin("o\0".into());
         let mut discount_id = discount("d", DiscountScope::Channel, 1, 1);
         discount_id.id = DiscountVersionId("d\0".into());
         let mut discount_channel = discount("d", DiscountScope::Channel, 1, 1);
-        discount_channel.channel = ChannelId("c\0".into());
+        discount_channel.channel = channel_id("c\0");
         let mut discount_origin = discount("d", DiscountScope::Channel, 1, 1);
         discount_origin.origin = VersionOrigin("o\0".into());
         let mut discount_model = discount("d", DiscountScope::Channel, 1, 1);
-        discount_model.scope = DiscountScope::Model(ModelId("m\0".into()));
+        discount_model.scope = DiscountScope::Model(mid("m\0"));
         drive_rejections(
             &store,
             "official_price_versions",
@@ -1213,9 +1202,9 @@ fn selling_text_fields_reject_nul() {
         let mut selling_id = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
         selling_id.id = SellingPriceVersionId("s\0".into());
         let mut selling_channel = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
-        selling_channel.channel = ChannelId("c\0".into());
+        selling_channel.channel = channel_id("c\0");
         let mut selling_model = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
-        selling_model.model = ModelId("m\0".into());
+        selling_model.model = mid("m\0");
         let mut selling_official = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
         selling_official.official = OfficialPriceVersionId("o\0".into());
         let mut selling_discount = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
@@ -1264,18 +1253,14 @@ fn official_model_is_part_of_the_key() {
         let store = fresh().await;
         let row = official("o-100", 100, prices(Currency::Usd, 1, 2, 3));
         store.insert_official(row.clone()).await.expect("insert");
-        let other = ModelId("other".into());
-        let upper = ModelId("GPT-4o-mini".into());
+        let other = mid("other");
+        let upper = mid("GPT-4o-mini");
         expect_code(
-            store
-                .official_at(&row.platform, &other, UnixMillis(100))
-                .await,
+            store.official_at(&row.platform, &other, millis(100)).await,
             "none",
         );
         expect_code(
-            store
-                .official_at(&row.platform, &upper, UnixMillis(100))
-                .await,
+            store.official_at(&row.platform, &upper, millis(100)).await,
             "none",
         );
         assert_eq!(
@@ -1289,35 +1274,31 @@ fn official_model_is_part_of_the_key() {
 fn discount_channel_and_model_are_part_of_the_key() {
     block(async {
         let store = fresh().await;
-        let scope = DiscountScope::Model(ModelId("gpt-4o-mini".into()));
+        let scope = DiscountScope::Model(mid("gpt-4o-mini"));
         let row = discount("d-100", scope.clone(), 100, 9);
         store.insert_discount(row.clone()).await.expect("insert");
-        let other_model = DiscountScope::Model(ModelId("other".into()));
-        let upper_model = DiscountScope::Model(ModelId("GPT-4o-mini".into()));
-        let other_channel = ChannelId("other".into());
-        let upper_channel = ChannelId("Qiniu".into());
+        let other_model = DiscountScope::Model(mid("other"));
+        let upper_model = DiscountScope::Model(mid("GPT-4o-mini"));
+        let other_channel = channel_id("other");
+        let upper_channel = channel_id("Qiniu");
         expect_code(
             store
-                .discount_at(&row.channel, &other_model, UnixMillis(100))
+                .discount_at(&row.channel, &other_model, millis(100))
                 .await,
             "none",
         );
         expect_code(
             store
-                .discount_at(&row.channel, &upper_model, UnixMillis(100))
+                .discount_at(&row.channel, &upper_model, millis(100))
                 .await,
             "none",
         );
         expect_code(
-            store
-                .discount_at(&other_channel, &scope, UnixMillis(100))
-                .await,
+            store.discount_at(&other_channel, &scope, millis(100)).await,
             "none",
         );
         expect_code(
-            store
-                .discount_at(&upper_channel, &scope, UnixMillis(100))
-                .await,
+            store.discount_at(&upper_channel, &scope, millis(100)).await,
             "none",
         );
         assert_eq!(discount_row(&store, &row.channel, &scope, 100).await, row);
@@ -1330,31 +1311,31 @@ fn selling_channel_and_model_are_part_of_the_key() {
         let store = fresh().await;
         let row = selling("s-100", 100, prices(Currency::Usd, 1, 0, 2));
         store.insert_selling(row.clone()).await.expect("insert");
-        let other_channel = ChannelId("other".into());
-        let upper_channel = ChannelId("Qiniu".into());
-        let other_model = ModelId("other".into());
-        let upper_model = ModelId("GPT-4o-mini".into());
+        let other_channel = channel_id("other");
+        let upper_channel = channel_id("Qiniu");
+        let other_model = mid("other");
+        let upper_model = mid("GPT-4o-mini");
         expect_code(
             store
-                .selling_at(&other_channel, &row.model, UnixMillis(100))
+                .selling_at(&other_channel, &row.model, millis(100))
                 .await,
             "none",
         );
         expect_code(
             store
-                .selling_at(&upper_channel, &row.model, UnixMillis(100))
+                .selling_at(&upper_channel, &row.model, millis(100))
                 .await,
             "none",
         );
         expect_code(
             store
-                .selling_at(&row.channel, &other_model, UnixMillis(100))
+                .selling_at(&row.channel, &other_model, millis(100))
                 .await,
             "none",
         );
         expect_code(
             store
-                .selling_at(&row.channel, &upper_model, UnixMillis(100))
+                .selling_at(&row.channel, &upper_model, millis(100))
                 .await,
             "none",
         );
@@ -1375,7 +1356,7 @@ fn official_times_are_read_after_both_versions() {
         store.insert_official(early.clone()).await.expect("early");
         store.insert_official(later.clone()).await.expect("later");
         expect_code(
-            store.official_at(&platform, &model, UnixMillis(99)).await,
+            store.official_at(&platform, &model, millis(99)).await,
             "none",
         );
         assert_eq!(official_row(&store, &platform, &model, 100).await, early);
@@ -1393,14 +1374,14 @@ fn official_times_are_read_after_both_versions() {
 fn discount_times_are_read_after_both_versions() {
     block(async {
         let store = fresh().await;
-        let scope = DiscountScope::Model(ModelId("gpt-4o-mini".into()));
+        let scope = DiscountScope::Model(mid("gpt-4o-mini"));
         let early = discount("d-100", scope.clone(), 100, 9);
         let later = discount("d-200", scope.clone(), 200, 6);
         let channel = early.channel.clone();
         store.insert_discount(early.clone()).await.expect("early");
         store.insert_discount(later.clone()).await.expect("later");
         expect_code(
-            store.discount_at(&channel, &scope, UnixMillis(99)).await,
+            store.discount_at(&channel, &scope, millis(99)).await,
             "none",
         );
         assert_eq!(discount_row(&store, &channel, &scope, 100).await, early);
@@ -1423,10 +1404,7 @@ fn selling_times_are_read_after_both_versions() {
         let (channel, model) = (early.channel.clone(), early.model.clone());
         store.insert_selling(early.clone()).await.expect("early");
         store.insert_selling(later.clone()).await.expect("later");
-        expect_code(
-            store.selling_at(&channel, &model, UnixMillis(99)).await,
-            "none",
-        );
+        expect_code(store.selling_at(&channel, &model, millis(99)).await, "none");
         assert_eq!(selling_row(&store, &channel, &model, 100).await, early);
         assert_eq!(selling_row(&store, &channel, &model, 150).await, early);
         assert_eq!(selling_row(&store, &channel, &model, 200).await, later);
@@ -1502,7 +1480,7 @@ fn corrupt_mixed_currencies_on_read_are_rejected() -> TestResult {
         }
         assert_err_code(
             store
-                .official_at(&row.platform, &row.model, UnixMillis(100))
+                .official_at(&row.platform, &row.model, millis(100))
                 .await,
             "corrupt",
         );
@@ -1513,7 +1491,7 @@ fn corrupt_mixed_currencies_on_read_are_rejected() -> TestResult {
         .await?;
         assert_err_code(
             store
-                .official_at(&row.platform, &row.model, UnixMillis(100))
+                .official_at(&row.platform, &row.model, millis(100))
                 .await,
             "corrupt",
         );
@@ -1529,7 +1507,7 @@ fn discount_ratio_allows_zero_numerator_and_rejects_corrupt_zero_denominator() -
         pv_ok(store.insert_discount(free.clone()).await)?;
         let got = pv_ok(
             store
-                .discount_at(&free.channel, &DiscountScope::Channel, UnixMillis(100))
+                .discount_at(&free.channel, &DiscountScope::Channel, millis(100))
                 .await,
         )?;
         assert_eq!(got, free);
@@ -1544,7 +1522,7 @@ fn discount_ratio_allows_zero_numerator_and_rejects_corrupt_zero_denominator() -
         }
         assert_err_code(
             store
-                .discount_at(&bad.channel, &DiscountScope::Channel, UnixMillis(200))
+                .discount_at(&bad.channel, &DiscountScope::Channel, millis(200))
                 .await,
             "corrupt",
         );
@@ -1567,13 +1545,13 @@ async fn propose_at(
     id: &str,
 ) -> Result<SellingPriceVersion, ProposeError> {
     let (c, p, m) = (
-        ChannelId(ch.into()),
+        channel_id(ch),
         PlatformId("openai".into()),
-        ModelId("gpt-4o-mini".into()),
+        mid("gpt-4o-mini"),
     );
     let cid = SellingPriceVersionId(id.into());
     store
-        .propose_selling(&c, &p, &m, coefficient, UnixMillis(at), cid)
+        .propose_selling(&c, &p, &m, coefficient, millis(at), cid)
         .await
 }
 
@@ -1595,44 +1573,38 @@ fn candidate_storage_is_isolated_from_selling_and_rejects_mutation() -> TestResu
         let early = selling("c-100", 100, prices(Currency::Usd, 945, 189, 3_780));
         let (ch, m) = (early.channel.clone(), early.model.clone());
         pv_ok(store.insert_candidate(early.clone()).await)?;
-        assert_err_code(store.candidate_at(&ch, &m, UnixMillis(99)).await, "none");
+        assert_err_code(store.candidate_at(&ch, &m, millis(99)).await, "none");
         assert_eq!(
-            pv_ok(store.candidate_at(&ch, &m, UnixMillis(150)).await)?,
+            pv_ok(store.candidate_at(&ch, &m, millis(150)).await)?,
             early
         );
-        assert_err_code(store.selling_at(&ch, &m, UnixMillis(100)).await, "none");
-        let trait_res = PriceVersions::selling_at(&store, &ch, &m, UnixMillis(100)).await;
+        assert_err_code(store.selling_at(&ch, &m, millis(100)).await, "none");
+        let trait_res = PriceVersions::selling_at(&store, &ch, &m, millis(100)).await;
         assert_err_code(trait_res, "none");
         let mut dup_at = early.clone();
         dup_at.id = SellingPriceVersionId("c-other".into());
         assert_err_code(store.insert_candidate(dup_at).await, "duplicate");
         let mut dup_id = early.clone();
-        dup_id.effective_at = UnixMillis(180);
+        dup_id.effective_at = millis(180);
         assert_err_code(store.insert_candidate(dup_id).await, "id");
-        let empty_ch = ChannelId(String::new());
+        let empty_ch = channel_id("");
         assert_err_code(
-            store.candidate_at(&empty_ch, &m, UnixMillis(100)).await,
+            store.candidate_at(&empty_ch, &m, millis(100)).await,
             "empty",
         );
-        assert_err_code(
-            store.candidate_at(&ch, &m, UnixMillis(u64::MAX)).await,
-            "none",
-        );
+        assert_err_code(store.candidate_at(&ch, &m, millis(u64::MAX)).await, "none");
         let back = selling("c-50", 50, prices(Currency::Cny, 10, 20, 30));
         let later = selling("c-200", 200, prices(Currency::Usd, 40, 50, 60));
         pv_ok(store.insert_candidate(back.clone()).await)?;
         pv_ok(store.insert_candidate(later.clone()).await)?;
+        assert_eq!(pv_ok(store.candidate_at(&ch, &m, millis(50)).await)?, back);
         assert_eq!(
-            pv_ok(store.candidate_at(&ch, &m, UnixMillis(50)).await)?,
-            back
-        );
-        assert_eq!(
-            pv_ok(store.candidate_at(&ch, &m, UnixMillis(10_000)).await)?,
+            pv_ok(store.candidate_at(&ch, &m, millis(10_000)).await)?,
             later
         );
         reject_table(store.pool(), "selling_candidate_versions", "c-100").await;
         assert_eq!(
-            pv_ok(store.candidate_at(&ch, &m, UnixMillis(100)).await)?,
+            pv_ok(store.candidate_at(&ch, &m, millis(100)).await)?,
             early
         );
         Ok(())
@@ -1650,15 +1622,15 @@ fn propose_selling_prefers_model_discount_falls_back_to_channel_and_isolates_sel
             100,
             prices(Currency::Usd, 1_000_000_000, 100, 4_000_000_000),
         );
-        let (ch, m) = (ChannelId("qiniu".into()), off.model.clone());
+        let (ch, m) = (channel_id("qiniu"), off.model.clone());
         pv_ok(store.insert_official(off).await)?;
         let p_orig = prices(Currency::Usd, 1_000_000_000, 100, 4_000_000_000);
         let got_none = propose_at(&store, "qiniu", full, 120, "cand-none").await?;
         let want_none = want_cand("cand-none", 120, p_orig, "o-100", "pricing:no-discount");
         assert_eq!(got_none, want_none);
-        let read_none = pv_ok(store.candidate_at(&ch, &m, UnixMillis(120)).await)?;
+        let read_none = pv_ok(store.candidate_at(&ch, &m, millis(120)).await)?;
         assert_eq!(read_none, want_none);
-        assert_err_code(store.selling_at(&ch, &m, UnixMillis(120)).await, "none");
+        assert_err_code(store.selling_at(&ch, &m, millis(120)).await, "none");
         assert_eq!(count(store.pool(), "selling_candidate_versions").await, 1);
         let d_ch = discount("d-ch-100", DiscountScope::Channel, 100, 9);
         let d_mod = discount("d-mod-300", DiscountScope::Model(m.clone()), 300, 8);
@@ -1670,10 +1642,10 @@ fn propose_selling_prefers_model_discount_falls_back_to_channel_and_isolates_sel
         want_ch.cost = prices(Currency::Usd, 900_000_000, 90, 3_600_000_000);
         assert_eq!(got_ch, want_ch);
         assert_eq!(
-            pv_ok(store.candidate_at(&ch, &m, UnixMillis(150)).await)?,
+            pv_ok(store.candidate_at(&ch, &m, millis(150)).await)?,
             want_ch
         );
-        assert_err_code(store.selling_at(&ch, &m, UnixMillis(150)).await, "none");
+        assert_err_code(store.selling_at(&ch, &m, millis(150)).await, "none");
         let d_ch_new = discount("d-ch-350", DiscountScope::Channel, 350, 7);
         pv_ok(store.insert_discount(d_ch_new).await)?;
         let got_mod = propose_at(&store, "qiniu", full, 400, "cand-400").await?;
@@ -1682,10 +1654,10 @@ fn propose_selling_prefers_model_discount_falls_back_to_channel_and_isolates_sel
         want_mod.cost = prices(Currency::Usd, 800_000_000, 80, 3_200_000_000);
         assert_eq!(got_mod, want_mod);
         assert_eq!(
-            pv_ok(store.candidate_at(&ch, &m, UnixMillis(400)).await)?,
+            pv_ok(store.candidate_at(&ch, &m, millis(400)).await)?,
             want_mod
         );
-        assert_err_code(store.selling_at(&ch, &m, UnixMillis(400)).await, "none");
+        assert_err_code(store.selling_at(&ch, &m, millis(400)).await, "none");
         let dup = propose_at(&store, "qiniu", full, 400, "cand-dup").await;
         assert!(matches!(
             dup,
@@ -1705,7 +1677,7 @@ fn propose_selling_rejects_errors_without_writing() -> TestResult {
         let zero = ratio(0, 10);
         let low = ratio(85, 100);
         let dbl = ratio(2, 1);
-        let mod_scope = DiscountScope::Model(ModelId("gpt-4o-mini".into()));
+        let mod_scope = DiscountScope::Model(mid("gpt-4o-mini"));
         let d_ch = discount("d-ch-100", DiscountScope::Channel, 100, 9);
         pv_ok(store.insert_discount(d_ch).await)?;
         let no_off = propose_at(&store, "qiniu", full, 100, "c-no-off").await;
@@ -1760,9 +1732,9 @@ fn propose_selling_rejects_errors_without_writing() -> TestResult {
 fn coeff(id: &str, ch: &str, coefficient: DiscountRatio, at: u64) -> SaleCoefficientVersion {
     SaleCoefficientVersion::new(
         id.into(),
-        ChannelId(ch.into()),
+        channel_id(ch),
         coefficient,
-        UnixMillis(at),
+        millis(at),
         VersionOrigin("config".into()),
     )
 }
@@ -1772,7 +1744,7 @@ async fn coeff_row(
     ch: &ChannelId,
     at: u64,
 ) -> Result<SaleCoefficientVersion, String> {
-    pv_ok(store.sale_coefficient_at(ch, UnixMillis(at)).await)
+    pv_ok(store.sale_coefficient_at(ch, millis(at)).await)
 }
 
 async fn put_coeff(
@@ -1788,7 +1760,7 @@ async fn put_coeff(
 }
 
 async fn coeff_err(store: &PostgresPriceVersions, ch: &ChannelId, at: u64, want: &str) {
-    assert_err_code(store.sale_coefficient_at(ch, UnixMillis(at)).await, want);
+    assert_err_code(store.sale_coefficient_at(ch, millis(at)).await, want);
 }
 
 #[test]
@@ -1801,7 +1773,7 @@ fn sale_coefficient_timeline_rejections_and_immutability() -> TestResult {
             "channel,denominator,effective_at,id,numerator,origin"
         );
         assert_eq!(data_types(store.pool(), tbl).await, "bigint,text");
-        let (ch, other) = (ChannelId("qiniu".into()), ChannelId("other".into()));
+        let (ch, other) = (channel_id("qiniu"), channel_id("other"));
         let k100 = put_coeff(&store, "k-100", "qiniu", ratio(1, 1), 100).await?;
         let k300 = put_coeff(&store, "k-300", "qiniu", ratio(95, 100), 300).await?;
         coeff_err(&store, &ch, 99, "none").await;
@@ -1828,7 +1800,7 @@ fn sale_coefficient_timeline_rejections_and_immutability() -> TestResult {
             assert_err_code(store.insert_sale_coefficient(bad).await, expected);
             assert_eq!(count(store.pool(), tbl).await, before);
         }
-        let empty = ChannelId(String::new());
+        let empty = channel_id("");
         coeff_err(&store, &empty, 100, "empty").await;
         coeff_err(&store, &ch, u64::MAX, "none").await;
         let k_zero = put_coeff(&store, "k-zero-num", "zero-ch", ratio(0, 10), 100).await?;
@@ -1847,7 +1819,7 @@ fn propose_selling_uses_stored_coefficient_and_no_discount_fallback() -> TestRes
         let orig = prices(Currency::Usd, 1_000_000_000, 200_000_000, 4_000_000_000);
         let scaled = prices(Currency::Usd, 950_000_000, 190_000_000, 3_800_000_000);
         let off = official("o-100", 100, orig);
-        let (ch, m) = (ChannelId("qiniu".into()), off.model.clone());
+        let (ch, m) = (channel_id("qiniu"), off.model.clone());
         pv_ok(store.insert_official(off).await)?;
         let d_ch = discount("d-ch-100", DiscountScope::Channel, 100, 9);
         pv_ok(store.insert_discount(d_ch).await)?;
@@ -1856,7 +1828,7 @@ fn propose_selling_uses_stored_coefficient_and_no_discount_fallback() -> TestRes
         let mut want = want_cand("cand-150", 150, scaled, "o-100", "d-ch-100");
         want.cost = prices(Currency::Usd, 900_000_000, 180_000_000, 3_600_000_000);
         assert_eq!(got, want);
-        let read = pv_ok(store.candidate_at(&ch, &m, UnixMillis(150)).await)?;
+        let read = pv_ok(store.candidate_at(&ch, &m, millis(150)).await)?;
         assert_eq!(read, want);
         put_coeff(&store, "k-300", "qiniu", ratio(1, 1), 300).await?;
         let got_full = propose_at(&store, "qiniu", ratio(1, 1), 350, "cand-350").await?;
@@ -1864,7 +1836,7 @@ fn propose_selling_uses_stored_coefficient_and_no_discount_fallback() -> TestRes
         want_full.cost = want.cost;
         assert_eq!(got_full, want_full);
         let mut d_low = discount("d-low-100", DiscountScope::Channel, 100, 8);
-        d_low.channel = ChannelId("low-ch".into());
+        d_low.channel = channel_id("low-ch");
         pv_ok(store.insert_discount(d_low).await)?;
         put_coeff(&store, "k-low-100", "low-ch", ratio(75, 100), 100).await?;
         put_coeff(&store, "k-nd-100", "nodisc-low", ratio(95, 100), 100).await?;
@@ -1878,16 +1850,16 @@ fn propose_selling_uses_stored_coefficient_and_no_discount_fallback() -> TestRes
             assert_eq!(count(store.pool(), cands).await, before);
         }
         let got_dir = propose_at(&store, "direct", ratio(1, 1), 150, "cand-direct").await?;
-        let direct = ChannelId("direct".into());
+        let direct = channel_id("direct");
         let mut want_dir = want_cand("cand-direct", 150, orig, "o-100", "pricing:no-discount");
         want_dir.channel = direct.clone();
         assert_eq!(got_dir, want_dir);
         assert_eq!(count(store.pool(), cands).await, before + 1);
-        let sell_res = store.selling_at(&direct, &m, UnixMillis(150)).await;
+        let sell_res = store.selling_at(&direct, &m, millis(150)).await;
         assert_err_code(sell_res, "none");
-        let trait_res = PriceVersions::selling_at(&store, &direct, &m, UnixMillis(150)).await;
+        let trait_res = PriceVersions::selling_at(&store, &direct, &m, millis(150)).await;
         assert_err_code(trait_res, "none");
-        let read_dir = pv_ok(store.candidate_at(&direct, &m, UnixMillis(150)).await)?;
+        let read_dir = pv_ok(store.candidate_at(&direct, &m, millis(150)).await)?;
         assert_eq!(read_dir, want_dir);
         Ok(())
     })
@@ -1901,16 +1873,16 @@ fn propose_selling_uses_non_unit_param_coefficient_without_stored_row() -> TestR
         let off = official("o-100", 100, orig);
         let model = off.model.clone();
         pv_ok(store.insert_official(off).await)?;
-        let direct = ChannelId("direct".into());
+        let direct = channel_id("direct");
         let got_up = propose_at(&store, "direct", ratio(11, 10), 150, "cand-up").await?;
         let p_up = prices(Currency::Usd, 1_100, 112, 4_400);
         let mut want_up = want_cand("cand-up", 150, p_up, "o-100", NO_DISCOUNT_VERSION_ID);
         want_up.channel = direct.clone();
         want_up.cost = orig;
         assert_eq!(got_up, want_up);
-        let read_up = pv_ok(store.candidate_at(&direct, &model, UnixMillis(150)).await)?;
+        let read_up = pv_ok(store.candidate_at(&direct, &model, millis(150)).await)?;
         assert_eq!(read_up, want_up);
-        let sell_up = store.selling_at(&direct, &model, UnixMillis(150)).await;
+        let sell_up = store.selling_at(&direct, &model, millis(150)).await;
         assert_err_code(sell_up, "none");
         let d_ch = discount("d-ch-100", DiscountScope::Channel, 100, 9);
         let ch = d_ch.channel.clone();
@@ -1920,9 +1892,9 @@ fn propose_selling_uses_non_unit_param_coefficient_without_stored_row() -> TestR
         let mut want_down = want_cand("cand-down", 150, p_down, "o-100", "d-ch-100");
         want_down.cost = prices(Currency::Usd, 900, 91, 3_600);
         assert_eq!(got_down, want_down);
-        let read_down = pv_ok(store.candidate_at(&ch, &model, UnixMillis(150)).await)?;
+        let read_down = pv_ok(store.candidate_at(&ch, &model, millis(150)).await)?;
         assert_eq!(read_down, want_down);
-        let sell_down = store.selling_at(&ch, &model, UnixMillis(150)).await;
+        let sell_down = store.selling_at(&ch, &model, millis(150)).await;
         assert_err_code(sell_down, "none");
         let coeffs = count(store.pool(), "channel_sale_coefficient_versions").await;
         assert_eq!(coeffs, 0);
@@ -1979,7 +1951,7 @@ fn discount_marker_is_reserved_in_insert_and_database() -> TestResult {
     run_pg(async {
         let store = fresh_store().await?;
         let tbl = "discount_versions";
-        let m = DiscountScope::Model(ModelId("gpt-4o-mini".into()));
+        let m = DiscountScope::Model(mid("gpt-4o-mini"));
         for bad in [
             discount("pricing:no-discount", DiscountScope::Channel, 100, 9),
             discount("pricing:no-discount", m, 200, 8),
@@ -2021,7 +1993,7 @@ fn discount_model_name_error_takes_precedence_over_reserved_id() -> TestResult {
     run_pg(async {
         let store = fresh_store().await?;
         for (model, want, at) in [("", "empty", 100), ("gpt\0-4o", "nul", 200)] {
-            let scope = DiscountScope::Model(ModelId(model.into()));
+            let scope = DiscountScope::Model(mid(model));
             let bad = discount(NO_DISCOUNT_VERSION_ID, scope, at, 9);
             assert_err_code(store.insert_discount(bad.clone()).await, want);
             let via_trait = PriceVersions::insert_discount(&store, bad).await;
@@ -2091,7 +2063,7 @@ fn propose_selling_uses_the_model_or_channel_discount_ratio() -> TestResult {
             ("d-clow-ch", "chan-only-low", ch_scope, 9),
         ] {
             let mut row = discount(id, scope, 100, num);
-            row.channel = ChannelId(ch.into());
+            row.channel = channel_id(ch);
             pv_ok(store.insert_discount(row).await)?;
         }
         let full = ratio(1, 1);
@@ -2101,7 +2073,7 @@ fn propose_selling_uses_the_model_or_channel_discount_ratio() -> TestResult {
         ] {
             let got = propose_at(&store, ch, full, 150, cid).await?;
             let mut want = want_cand(cid, 150, scaled, "o-100", disc);
-            want.channel = ChannelId(ch.into());
+            want.channel = channel_id(ch);
             want.cost = prices(Currency::Usd, 800_000_000, 160_000_000, 3_200_000_000);
             assert_eq!(got, want);
             assert_eq!(count(store.pool(), cands).await, rows);
@@ -2144,8 +2116,8 @@ async fn put_sell(
     p: TokenPrices,
 ) -> Result<SellingPriceVersion, String> {
     let row = SellingPriceVersion {
-        channel: ChannelId(ch.into()),
-        model: ModelId(model.into()),
+        channel: channel_id(ch),
+        model: mid(model),
         ..selling(id, at, p)
     };
     pv_ok(store.insert_selling(row.clone()).await)?;
@@ -2178,7 +2150,7 @@ async fn seed_price_drop_for(
     pv_ok(store.insert_official(official("o-100", 100, p0)).await)?;
     pv_ok(store.insert_official(official("o-150", 150, p1)).await)?;
     let mut old = selling("s-100", 100, p0);
-    old.channel = ChannelId(ch.into());
+    old.channel = channel_id(ch);
     pv_ok(store.insert_selling(old.clone()).await)?;
     let cand_id = format!("c-{at}");
     let cand = propose_at(store, ch, ratio(1, 1), at, &cand_id).await?;
@@ -2197,7 +2169,7 @@ fn promote_candidate_auto_passes_and_the_table_lists_only_effective_prices() -> 
     run_pg(async {
         let (store, old, cand) = seed_price_drop().await?;
         let (ch, m, t) = (&cand.channel, &cand.model, ChangeThreshold::new(70)?);
-        let u200 = UnixMillis(200);
+        let u200 = millis(200);
         let got = store.promote_candidate(ch, m, u200, t).await?;
         assert_eq!(got, PromoteOutcome::Promoted(cand.clone()));
         assert_eq!(selling_row(&store, ch, m, 200).await, cand);
@@ -2218,7 +2190,7 @@ fn promote_candidate_blocks_a_big_change_and_keeps_the_old_price() -> TestResult
     run_pg(async {
         let (store, old, cand) = seed_price_drop().await?;
         let (ch, m, t) = (&cand.channel, &cand.model, ChangeThreshold::default());
-        let u200 = UnixMillis(200);
+        let u200 = millis(200);
         let got = store.promote_candidate(ch, m, u200, t).await?;
         let change = |kind, previous, current| BlockReason::PriceChange {
             kind,
@@ -2244,7 +2216,7 @@ fn promote_candidate_rejects_non_exact_time() -> TestResult {
     run_pg(async {
         let (store, old, cand) = seed_price_drop().await?;
         let (ch, m, t) = (&cand.channel, &cand.model, ChangeThreshold::new(70)?);
-        let later = UnixMillis(250);
+        let later = millis(250);
         assert_eq!(pv_ok(store.candidate_at(ch, m, later).await)?, cand);
         assert_no_cand(store.promote_candidate(ch, m, later, t).await);
         assert_eq!(count(store.pool(), "selling_price_versions").await, 1);
@@ -2258,7 +2230,7 @@ fn confirm_candidate_writes_a_blocked_price_from_the_confirmation_time() -> Test
     run_pg(async {
         let (store, old, cand) = seed_price_drop().await?;
         let (ch, m, t) = (&cand.channel, &cand.model, ChangeThreshold::default());
-        let (u200, u250, u300) = (UnixMillis(200), UnixMillis(250), UnixMillis(300));
+        let (u200, u250, u300) = (millis(200), millis(250), millis(300));
         let blocked = store.promote_candidate(ch, m, u200, t).await?;
         assert!(matches!(blocked, PromoteOutcome::Blocked(_)));
         let p_new = prices(Currency::Usd, 400_000_000, 80_000_000, 1_600_000_000);
@@ -2268,7 +2240,7 @@ fn confirm_candidate_writes_a_blocked_price_from_the_confirmation_time() -> Test
         assert_eq!(selling_row(&store, ch, m, 250).await, want);
         let other = propose_at(&store, "qiniu", ratio(1, 1), 210, "c-210").await?;
         assert_eq!(other.id, SellingPriceVersionId("c-210".into()));
-        let dup_at = store.confirm_candidate(ch, m, UnixMillis(210), u250).await;
+        let dup_at = store.confirm_candidate(ch, m, millis(210), u250).await;
         assert!(matches!(
             dup_at,
             Err(PromoteError::Store(PriceVersionError::Rejected(
@@ -2297,7 +2269,7 @@ fn confirm_candidate_preserves_a_real_discount_id() -> TestResult {
         let disc_id = DiscountVersionId("d-100".into());
         assert_eq!(cand.discount, disc_id);
         let (ch, m, t) = (&cand.channel, &cand.model, ChangeThreshold::default());
-        let (u200, u250) = (UnixMillis(200), UnixMillis(250));
+        let (u200, u250) = (millis(200), millis(250));
         let blocked = store.promote_candidate(ch, m, u200, t).await?;
         assert!(matches!(blocked, PromoteOutcome::Blocked(_)));
         let mut want = want_cand("c-200", 250, p1, "o-150", "d-100");
@@ -2316,8 +2288,8 @@ fn confirm_candidate_preserves_a_real_discount_id() -> TestResult {
 fn confirm_candidate_still_rejects_missing_or_zero_price() -> TestResult {
     run_pg(async {
         let store = fresh_store().await?;
-        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
-        let (u100, u300, u400) = (UnixMillis(100), UnixMillis(300), UnixMillis(400));
+        let (ch, m) = (channel_id("qiniu"), mid("gpt-4o-mini"));
+        let (u100, u300, u400) = (millis(100), millis(300), millis(400));
         assert_no_cand(store.confirm_candidate(&ch, &m, u100, u100).await);
         let z1 = selling("c-zero", 300, prices(Currency::Usd, 5, 3, 0));
         let z2 = selling("c-zero2", 400, prices(Currency::Usd, 0, 3, 0));
@@ -2350,9 +2322,9 @@ fn check(
 ) -> CandidateCheck {
     CandidateCheck::new(
         id.into(),
-        ChannelId("qiniu".into()),
-        ModelId("gpt-4o-mini".into()),
-        UnixMillis(at),
+        channel_id("qiniu"),
+        mid("gpt-4o-mini"),
+        millis(at),
         fetch,
         mapping,
         threshold,
@@ -2379,10 +2351,10 @@ fn review_candidate_queues_a_price_change_and_alerts() -> TestResult {
         let got = store.review_candidate(&input, &sink).await?;
         let want = PendingConfirmation {
             id: "q-1".into(),
-            channel: ChannelId("qiniu".into()),
-            model: ModelId("gpt-4o-mini".into()),
-            candidate_at: Some(UnixMillis(200)),
-            created_at: UnixMillis(200),
+            channel: channel_id("qiniu"),
+            model: mid("gpt-4o-mini"),
+            candidate_at: Some(millis(200)),
+            created_at: millis(200),
             reasons: vec![
                 "price_change:input".into(),
                 "price_change:cached_input".into(),
@@ -2406,7 +2378,7 @@ fn review_candidate_queues_a_price_change_and_alerts() -> TestResult {
             "reasons=\"price_change:input,price_change:cached_input,price_change:output\"\n",
         );
         assert_eq!(alert_text(sink)?, line);
-        let (u200, u250) = (UnixMillis(200), UnixMillis(250));
+        let (u200, u250) = (millis(200), millis(250));
         let confirmed = store.confirm_candidate(ch, m, u200, u250).await?;
         assert_eq!(confirmed.effective_at, u250);
         assert_eq!(count(store.pool(), "selling_price_versions").await, 2);
@@ -2428,18 +2400,18 @@ fn review_candidate_queues_fetch_and_mapping_failures_and_keeps_the_old_price() 
         let got_map = store.review_candidate(&c_map, &sink).await?;
         let want_fetch = PendingConfirmation {
             id: "q-2".into(),
-            channel: ChannelId("qiniu".into()),
-            model: ModelId("gpt-4o-mini".into()),
+            channel: channel_id("qiniu"),
+            model: mid("gpt-4o-mini"),
             candidate_at: None,
-            created_at: UnixMillis(200),
+            created_at: millis(200),
             reasons: vec!["fetch_failed".into()],
         };
         let want_map = PendingConfirmation {
             id: "q-3".into(),
-            channel: ChannelId("qiniu".into()),
-            model: ModelId("gpt-4o-mini".into()),
+            channel: channel_id("qiniu"),
+            model: mid("gpt-4o-mini"),
             candidate_at: None,
-            created_at: UnixMillis(200),
+            created_at: millis(200),
             reasons: vec!["mapping_failed".into(), "missing_price".into()],
         };
         assert_eq!(got_fetch, ReviewOutcome::Queued(want_fetch.clone()));
@@ -2481,7 +2453,7 @@ fn review_candidate_promotes_a_passing_candidate_and_does_not_queue() -> TestRes
 fn review_candidate_queues_missing_and_zero_price_and_confirm_still_rejects() -> TestResult {
     run_pg(async {
         let store = fresh_store().await?;
-        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
+        let (ch, m) = (channel_id("qiniu"), mid("gpt-4o-mini"));
         let (ok_f, mapped) = (FetchStatus::Succeeded, MappingStatus::Mapped);
         let t = ChangeThreshold::default();
         let sink = WriteAlertSink::new(Vec::new());
@@ -2492,7 +2464,7 @@ fn review_candidate_queues_missing_and_zero_price_and_confirm_still_rejects() ->
             channel: ch.clone(),
             model: m.clone(),
             candidate_at: None,
-            created_at: UnixMillis(500),
+            created_at: millis(500),
             reasons: vec!["missing_price".into()],
         };
         assert_eq!(got_miss, ReviewOutcome::Queued(want_miss.clone()));
@@ -2504,12 +2476,12 @@ fn review_candidate_queues_missing_and_zero_price_and_confirm_still_rejects() ->
             id: "q-5".into(),
             channel: ch.clone(),
             model: m.clone(),
-            candidate_at: Some(UnixMillis(300)),
-            created_at: UnixMillis(300),
+            candidate_at: Some(millis(300)),
+            created_at: millis(300),
             reasons: vec!["zero_price:output".into()],
         };
         assert_eq!(got_zero, ReviewOutcome::Queued(want_zero.clone()));
-        let u300 = UnixMillis(300);
+        let u300 = millis(300);
         let res = store.confirm_candidate(&ch, &m, u300, u300).await;
         let Err(PromoteError::Rejected(reasons)) = res else {
             panic!("expected rejected, got {res:?}");
@@ -2546,12 +2518,8 @@ fn review_candidate_promotes_a_missing_cache_price_but_queues_a_vanished_one() -
             .review_candidate(&check("q-1", 300, ok_f, mapped, t), &sink)
             .await?;
         assert_eq!(got, ReviewOutcome::Promoted(none));
-        let (ch, m, u300) = (
-            ChannelId("qiniu".into()),
-            ModelId("gpt-4o-mini".into()),
-            300,
-        );
-        let frozen = first.selling_snapshot(&ch, &m, UnixMillis(u300)).await?;
+        let (ch, m, u300) = (channel_id("qiniu"), mid("gpt-4o-mini"), 300);
+        let frozen = first.selling_snapshot(&ch, &m, millis(u300)).await?;
         assert_eq!(
             units(&frozen, &usage("gpt-4o-mini", 4_000_000, 1_000_000, 0)),
             Ok(25)
@@ -2572,7 +2540,7 @@ fn review_candidate_promotes_a_missing_cache_price_but_queues_a_vanished_one() -
         };
         assert_eq!(queued.reasons, vec!["zero_price:cached_input".to_string()]);
         let human = second
-            .confirm_candidate(&ch, &m, UnixMillis(200), UnixMillis(200))
+            .confirm_candidate(&ch, &m, millis(200), millis(200))
             .await?;
         assert_eq!(human.selling.cached_input.minor_units, 0);
         Ok(())
@@ -2583,10 +2551,10 @@ fn review_candidate_promotes_a_missing_cache_price_but_queues_a_vanished_one() -
 fn format_alert_escapes_logfmt_values_and_stays_one_line() {
     let entry = PendingConfirmation {
         id: "a\"b\\c".into(),
-        channel: ChannelId("q\nx\r\ty".into()),
-        model: ModelId("m\u{1}\u{7f}\u{85}好".into()),
-        candidate_at: Some(UnixMillis(7)),
-        created_at: UnixMillis(9),
+        channel: channel_id("q\nx\r\ty"),
+        model: mid("m\u{1}\u{7f}\u{85}好"),
+        candidate_at: Some(millis(7)),
+        created_at: millis(9),
         reasons: vec!["r\tz".into(), "k\u{2028}\u{2029}".into()],
     };
     let line = crate::format_alert(&entry);
@@ -2622,10 +2590,10 @@ fn review_candidate_queues_a_missing_price_when_only_an_earlier_candidate_exists
         let got = store.review_candidate(&input, &sink).await?;
         let want = PendingConfirmation {
             id: "q-1".into(),
-            channel: ChannelId("qiniu".into()),
-            model: ModelId("gpt-4o-mini".into()),
+            channel: channel_id("qiniu"),
+            model: mid("gpt-4o-mini"),
             candidate_at: None,
-            created_at: UnixMillis(150),
+            created_at: millis(150),
             reasons: vec!["missing_price".into()],
         };
         assert_eq!(got, ReviewOutcome::Queued(want.clone()));
@@ -2675,10 +2643,10 @@ fn pending_reason_codes_have_no_comma_and_round_trip_through_the_queue() -> Test
         let store = fresh_store().await?;
         let entry = PendingConfirmation {
             id: "r-1".into(),
-            channel: ChannelId("qiniu".into()),
-            model: ModelId("gpt-4o-mini".into()),
-            candidate_at: Some(UnixMillis(100)),
-            created_at: UnixMillis(100),
+            channel: channel_id("qiniu"),
+            model: mid("gpt-4o-mini"),
+            candidate_at: Some(millis(100)),
+            created_at: millis(100),
             reasons: codes.clone(),
         };
         pv_ok(store.insert_pending(&entry).await)?;
@@ -2718,15 +2686,15 @@ fn review_candidate_is_idempotent_for_a_repeated_candidate_check() -> TestResult
         assert_eq!(third.id, "q-3");
         assert_eq!(count(store.pool(), "pending_confirmations").await, 2);
         let other_cand = SellingPriceVersion {
-            model: ModelId("gpt-4o".into()),
+            model: mid("gpt-4o"),
             ..selling("c-other", 200, prices(Currency::Usd, 0, 3, 7))
         };
         pv_ok(store.insert_candidate(other_cand).await)?;
         let other_in = CandidateCheck::new(
             "q-4".into(),
-            ChannelId("qiniu".into()),
-            ModelId("gpt-4o".into()),
-            UnixMillis(200),
+            channel_id("qiniu"),
+            mid("gpt-4o"),
+            millis(200),
             ok_f,
             mapped,
             t,
@@ -2738,15 +2706,15 @@ fn review_candidate_is_idempotent_for_a_repeated_candidate_check() -> TestResult
         assert_eq!(other.id, "q-4");
         assert_eq!(count(store.pool(), "pending_confirmations").await, 3);
         let other_ch_cand = SellingPriceVersion {
-            channel: ChannelId("other".into()),
+            channel: channel_id("other"),
             ..selling("c-ch", 200, prices(Currency::Usd, 0, 3, 7))
         };
         pv_ok(store.insert_candidate(other_ch_cand).await)?;
         let other_ch_in = CandidateCheck::new(
             "q-5".into(),
-            ChannelId("other".into()),
-            ModelId("gpt-4o-mini".into()),
-            UnixMillis(200),
+            channel_id("other"),
+            mid("gpt-4o-mini"),
+            millis(200),
             ok_f,
             mapped,
             t,
@@ -2886,7 +2854,7 @@ fn review_candidate_keeps_the_error_when_a_same_id_and_time_row_differs_in_price
 
 fn usage(model: &str, input: u64, cached: u64, output: u64) -> ModelUsage {
     ModelUsage {
-        model: ModelId(model.into()),
+        model: mid(model),
         tokens: TokenUsage {
             input_tokens: input,
             cached_input_tokens: cached,
@@ -3045,11 +3013,11 @@ fn selling_snapshot_freezes_the_price_in_effect_at_request_time() -> TestResult 
         let p3 = prices(Currency::Usd, 2_000_000_000, 400_000_000, 8_000_000_000);
         pv_ok(store.insert_selling(selling("s-100", 100, p1)).await)?;
         pv_ok(store.insert_selling(selling("s-200", 200, p2)).await)?;
-        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
-        let s150 = store.selling_snapshot(&ch, &m, UnixMillis(150)).await?;
-        let s199 = store.selling_snapshot(&ch, &m, UnixMillis(199)).await?;
-        let s200 = store.selling_snapshot(&ch, &m, UnixMillis(200)).await?;
-        let s300 = store.selling_snapshot(&ch, &m, UnixMillis(300)).await?;
+        let (ch, m) = (channel_id("qiniu"), mid("gpt-4o-mini"));
+        let s150 = store.selling_snapshot(&ch, &m, millis(150)).await?;
+        let s199 = store.selling_snapshot(&ch, &m, millis(199)).await?;
+        let s200 = store.selling_snapshot(&ch, &m, millis(200)).await?;
+        let s300 = store.selling_snapshot(&ch, &m, millis(300)).await?;
         assert_eq!(s150.version().id.0, "s-100");
         assert_eq!(s199.version().id.0, "s-100");
         assert_eq!(s200.version().id.0, "s-200");
@@ -3059,21 +3027,21 @@ fn selling_snapshot_freezes_the_price_in_effect_at_request_time() -> TestResult 
         assert_eq!(units(&s150, &base), Ok(3_000_000));
         assert_eq!(units(&s200, &base), Ok(1_200_000));
         assert_eq!(units(&s150, &with_cached), Ok(3_400_000));
-        let old250 = store.selling_snapshot(&ch, &m, UnixMillis(250)).await?;
+        let old250 = store.selling_snapshot(&ch, &m, millis(250)).await?;
         assert_eq!(old250.version().id.0, "s-200");
         pv_ok(store.insert_selling(selling("s-300", 300, p3)).await)?;
         assert_eq!(old250.version().id.0, "s-200");
         assert_eq!(units(&old250, &base), Ok(1_200_000));
-        let new300 = store.selling_snapshot(&ch, &m, UnixMillis(300)).await?;
+        let new300 = store.selling_snapshot(&ch, &m, millis(300)).await?;
         assert_eq!(new300.version().id.0, "s-300");
         assert_eq!(units(&new300, &base), Ok(6_000_000));
-        let again250 = store.selling_snapshot(&ch, &m, UnixMillis(250)).await?;
+        let again250 = store.selling_snapshot(&ch, &m, millis(250)).await?;
         assert_eq!(again250.version().id.0, "s-200");
-        let other_ch = ChannelId("other".into());
-        let other_m = ModelId("gpt-4o".into());
-        let wrong_channel = store.selling_snapshot(&other_ch, &m, UnixMillis(300)).await;
+        let other_ch = channel_id("other");
+        let other_m = mid("gpt-4o");
+        let wrong_channel = store.selling_snapshot(&other_ch, &m, millis(300)).await;
         assert!(matches!(wrong_channel, Err(SnapshotError::NoPrice)));
-        let wrong_model = store.selling_snapshot(&ch, &other_m, UnixMillis(300)).await;
+        let wrong_model = store.selling_snapshot(&ch, &other_m, millis(300)).await;
         assert!(matches!(wrong_model, Err(SnapshotError::NoPrice)));
         Ok(())
     })
@@ -3083,7 +3051,7 @@ fn selling_snapshot_freezes_the_price_in_effect_at_request_time() -> TestResult 
 fn selling_snapshot_never_reads_candidates_until_they_are_promoted() -> TestResult {
     run_pg(async {
         let (store, _, cand) = seed_price_drop().await?;
-        let (ch, m, u200) = (&cand.channel, &cand.model, UnixMillis(200));
+        let (ch, m, u200) = (&cand.channel, &cand.model, millis(200));
         let req = usage("gpt-4o-mini", 1_000, 0, 500);
         let before = store.selling_snapshot(ch, m, u200).await?;
         assert_eq!(before.version().id.0, "s-100");
@@ -3111,8 +3079,8 @@ fn selling_snapshot_rejects_missing_zero_and_non_usd_prices() -> TestResult {
 
     run_pg(async {
         let store = fresh_store().await?;
-        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
-        let u100 = UnixMillis(100);
+        let (ch, m) = (channel_id("qiniu"), mid("gpt-4o-mini"));
+        let u100 = millis(100);
         let missing = store.selling_snapshot(&ch, &m, u100).await;
         assert!(matches!(missing, Err(NoPrice)));
         let cand = selling("c-100", 100, prices(Currency::Usd, 5, 3, 7));
@@ -3130,7 +3098,7 @@ fn selling_snapshot_rejects_missing_zero_and_non_usd_prices() -> TestResult {
         pv_ok(cny_store.insert_selling(cny).await)?;
         let got_cny = cny_store.selling_snapshot(&ch, &m, u100).await;
         assert!(matches!(got_cny, Err(NotUsd(Input))));
-        let empty = ChannelId(String::new());
+        let empty = channel_id("");
         let bad = cny_store.selling_snapshot(&empty, &m, u100).await;
         let Err(Store(err)) = bad else {
             panic!("expected store error, got {bad:?}");
@@ -3147,10 +3115,10 @@ fn selling_snapshot_maps_unreadable_inputs_to_no_price() -> TestResult {
     run_pg(async {
         let store = fresh_store().await?;
         store.pool().close().await;
-        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
-        let (ech, em) = (ChannelId(String::new()), ModelId(String::new()));
-        let (nch, nm) = (ChannelId("q\0x".into()), ModelId("g\0x".into()));
-        let (u100, umax) = (UnixMillis(100), UnixMillis(u64::MAX));
+        let (ch, m) = (channel_id("qiniu"), mid("gpt-4o-mini"));
+        let (ech, em) = (channel_id(""), mid(""));
+        let (nch, nm) = (channel_id("q\0x"), mid("g\0x"));
+        let (u100, umax) = (millis(100), millis(u64::MAX));
         for (c, model, at) in [
             (&nch, &m, u100),
             (&ch, &nm, u100),
@@ -3159,7 +3127,7 @@ fn selling_snapshot_maps_unreadable_inputs_to_no_price() -> TestResult {
             (&nch, &nm, u100),
             (&ech, &em, u100),
             (&ch, &m, umax),
-            (&ch, &m, UnixMillis(above_i64())),
+            (&ch, &m, millis(above_i64())),
         ] {
             let got = store.selling_snapshot(c, model, at).await;
             assert!(matches!(got, Err(NoPrice)));
@@ -3195,8 +3163,8 @@ fn selling_table_lists_the_latest_effective_price_per_model_in_byte_order() -> T
         let z1 = put_sell(&store, "s-z1", "qiniu", "Zeta", 250, p1).await?;
         let oa = put_sell(&store, "s-oa", "other", "gpt-a", 120, p3).await?;
         let oc = put_sell(&store, "s-oc", "other", "gpt-c", 100, p1).await?;
-        let q = ChannelId("qiniu".into());
-        let (u250, u300) = (UnixMillis(250), UnixMillis(300));
+        let q = channel_id("qiniu");
+        let (u250, u300) = (millis(250), millis(300));
         let t250 = pv_ok(store.selling_table_at(&q, u250).await)?;
         assert_eq!(t250, [z1.clone(), a1.clone(), b2.clone()]);
         let raw_sql = concat!(
@@ -3210,18 +3178,18 @@ fn selling_table_lists_the_latest_effective_price_per_model_in_byte_order() -> T
             .fetch_all(store.pool())
             .await?;
         assert_eq!(raw_order, ["gpt-a", "gpt-b", "Zeta"]);
-        let t200 = pv_ok(store.selling_table_at(&q, UnixMillis(200)).await)?;
+        let t200 = pv_ok(store.selling_table_at(&q, millis(200)).await)?;
         assert_eq!(t200, [a1.clone(), b2]);
-        let t100 = pv_ok(store.selling_table_at(&q, UnixMillis(100)).await)?;
+        let t100 = pv_ok(store.selling_table_at(&q, millis(100)).await)?;
         assert_eq!(t100, [b1]);
         let t300 = pv_ok(store.selling_table_at(&q, u300).await)?;
         assert_eq!(t300, [z1, a1, b3]);
-        let t99 = pv_ok(store.selling_table_at(&q, UnixMillis(99)).await)?;
+        let t99 = pv_ok(store.selling_table_at(&q, millis(99)).await)?;
         assert_eq!(t99, Vec::new());
-        let other = ChannelId("other".into());
+        let other = channel_id("other");
         let to = pv_ok(store.selling_table_at(&other, u300).await)?;
         assert_eq!(to, [oa, oc]);
-        let none = ChannelId("none".into());
+        let none = channel_id("none");
         let tn = pv_ok(store.selling_table_at(&none, u300).await)?;
         assert_eq!(tn, Vec::new());
         for row in &t250 {
@@ -3247,7 +3215,7 @@ fn selling_table_never_lists_candidates_until_they_are_promoted() -> TestResult 
     run_pg(async {
         let (store, old, cand) = seed_price_drop().await?;
         let (ch, m, t) = (&cand.channel, &cand.model, ChangeThreshold::default());
-        let (u200, u249, u250) = (UnixMillis(200), UnixMillis(249), UnixMillis(250));
+        let (u200, u249, u250) = (millis(200), millis(249), millis(250));
         let blocked = store.promote_candidate(ch, m, u200, t).await?;
         assert!(matches!(blocked, PromoteOutcome::Blocked(_)));
         let t200 = pv_ok(store.selling_table_at(ch, u200).await)?;
@@ -3265,11 +3233,11 @@ fn selling_table_never_lists_candidates_until_they_are_promoted() -> TestResult 
 fn selling_table_rejects_bad_keys_and_times() -> TestResult {
     run_pg(async {
         let store = fresh_store().await?;
-        let empty = ChannelId(String::new());
-        let nul = ChannelId("q\0x".into());
-        let ok = ChannelId("qiniu".into());
-        let u100 = UnixMillis(100);
-        let over = UnixMillis(above_i64());
+        let empty = channel_id("");
+        let nul = channel_id("q\0x");
+        let ok = channel_id("qiniu");
+        let u100 = millis(100);
+        let over = millis(above_i64());
         assert_err_code(store.selling_table_at(&empty, u100).await, "empty");
         assert_err_code(store.selling_table_at(&empty, over).await, "empty");
         assert_err_code(store.selling_table_at(&nul, u100).await, "none");
@@ -3279,10 +3247,7 @@ fn selling_table_rejects_bad_keys_and_times() -> TestResult {
 }
 
 fn qiniu() -> ChannelId {
-    ChannelId("qiniu".into())
-}
-fn mid(name: &str) -> ModelId {
-    ModelId(name.into())
+    channel_id("qiniu")
 }
 fn mids(names: &[&str]) -> Vec<ModelId> {
     names.iter().map(|name| mid(name)).collect()
@@ -3315,7 +3280,7 @@ fn cat_entry(model: &str, action: ListingAction, tokens: u64, at: u64) -> Catalo
         model: mid(model),
         action,
         max_output_tokens: nz(tokens),
-        at: UnixMillis(at),
+        at: millis(at),
     }
 }
 fn std_prices() -> TokenPrices {
@@ -3387,7 +3352,7 @@ async fn qplan(
     cands: &[ListingCandidate],
     at: u64,
 ) -> Result<ListingPlan, String> {
-    let (ch, off, u) = (qiniu(), mids(offered), UnixMillis(at));
+    let (ch, off, u) = (qiniu(), mids(offered), millis(at));
     plan_ok(store.plan_listing(&ch, &off, cands, u).await)
 }
 async fn qapply(
@@ -3396,7 +3361,7 @@ async fn qapply(
     plan: &ListingPlan,
     at: u64,
 ) -> Result<(), String> {
-    let (ch, u) = (qiniu(), UnixMillis(at));
+    let (ch, u) = (qiniu(), millis(at));
     apply_ok(store.apply_listing(cat, &ch, plan, u).await)
 }
 async fn seed_listed(
@@ -3492,8 +3457,8 @@ fn plan_reads_the_price_at_request_time_for_the_channel_and_aborts_on_store_erro
         let exact = qplan(&store, &["gpt-a"], &cands, 200).await?;
         assert_eq!(exact.changes, [chg("gpt-a", ListingAction::Listed, 4096)]);
         assert_eq!(exact.skipped, Vec::new());
-        let (ch, other, off) = (qiniu(), ChannelId("other".into()), mids(&["gpt-a"]));
-        let u200 = UnixMillis(200);
+        let (ch, other, off) = (qiniu(), channel_id("other"), mids(&["gpt-a"]));
+        let u200 = millis(200);
         let wrong = plan_ok(store.plan_listing(&other, &off, &cands, u200).await)?;
         assert_eq!(wrong.changes, Vec::new());
         assert_eq!(wrong.skipped, [skp("gpt-a", SkipReason::NoPrice)]);
@@ -3503,7 +3468,7 @@ fn plan_reads_the_price_at_request_time_for_the_channel_and_aborts_on_store_erro
             bad,
             Err(PlanError::Price(SnapshotError::Store(_)))
         ));
-        let empty = ChannelId(String::new());
+        let empty = channel_id("");
         let bad_ch = store.plan_listing(&empty, &off, &cands, u200).await;
         assert!(matches!(bad_ch, Err(PlanError::Store(StoreError::Empty))));
         assert_eq!(store.listing_records(&ch).await?, Vec::new());
@@ -3526,11 +3491,11 @@ fn apply_writes_the_catalog_then_the_record_with_time_and_reason() -> TestResult
         assert_eq!(store.listing_records(&qiniu()).await?, [record]);
         assert_eq!(REASON_LISTED, "mapped_with_price");
         assert_eq!(REASON_DELISTED, "removed_from_channel");
-        let other = ChannelId("other".into());
+        let other = channel_id("other");
         assert_eq!(store.listing_records(&other).await?, Vec::new());
-        let r_empty = store.listing_records(&ChannelId(String::new())).await;
+        let r_empty = store.listing_records(&channel_id("")).await;
         assert!(matches!(r_empty, Err(StoreError::Empty)));
-        let r_nul = store.listing_records(&ChannelId("a\0b".into())).await;
+        let r_nul = store.listing_records(&channel_id("a\0b")).await;
         assert!(matches!(r_nul, Err(StoreError::Nul)));
         Ok(())
     })
@@ -3623,7 +3588,7 @@ fn plan_does_not_mass_delist_and_keeps_listed_offered_models() -> TestResult {
 fn plan_listing_rejects_duplicate_models_and_candidates_outside_offered() -> TestResult {
     run_pg(async {
         let store = fresh_store().await?;
-        let (ch, ech, u200) = (qiniu(), ChannelId(String::new()), UnixMillis(200));
+        let (ch, ech, u200) = (qiniu(), channel_id(""), millis(200));
         let off = mids(&["gpt-a"]);
         let outside = [c4k("gpt-a"), c4k("gpt-b")];
         let got = store.plan_listing(&ch, &off, &outside, u200).await;
@@ -3665,7 +3630,7 @@ fn latest_listing_records_match_scanning_all_records() -> TestResult {
     use ListingAction::{Delisted, Listed};
     run_pg(async {
         let store = fresh_store().await?;
-        let (ch, other) = (qiniu(), ChannelId("other".into()));
+        let (ch, other) = (qiniu(), channel_id("other"));
         let rows = [
             (cat_entry("gpt-a", Listed, 4096, 100), REASON_LISTED),
             (cat_entry("gpt-a", Delisted, 4096, 200), REASON_DELISTED),
@@ -3681,7 +3646,7 @@ fn latest_listing_records_match_scanning_all_records() -> TestResult {
             model: mid("gpt-a"),
             action: Delisted,
             max_output_tokens: nz(1024),
-            at: UnixMillis(999),
+            at: millis(999),
         };
         store.insert_listing(&other_row, REASON_DELISTED).await?;
         let latest = store.latest_listing_records(&ch).await?;
@@ -3708,15 +3673,15 @@ fn latest_listing_records_match_scanning_all_records() -> TestResult {
         };
         let other_latest = store.latest_listing_records(&other).await?;
         assert_eq!(other_latest, [want_other]);
-        let none = ChannelId("none".into());
+        let none = channel_id("none");
         let none_latest = store.latest_listing_records(&none).await?;
         assert_eq!(none_latest, Vec::new());
-        let empty = ChannelId(String::new());
+        let empty = channel_id("");
         let l_empty = store.latest_listing_records(&empty).await;
         assert!(matches!(l_empty, Err(StoreError::Empty)));
         let r_empty = store.listing_records(&empty).await;
         assert!(matches!(r_empty, Err(StoreError::Empty)));
-        let nul = ChannelId("a\0b".into());
+        let nul = channel_id("a\0b");
         let l_nul = store.latest_listing_records(&nul).await;
         assert!(matches!(l_nul, Err(StoreError::Nul)));
         let r_nul = store.listing_records(&nul).await;
@@ -3736,7 +3701,7 @@ fn apply_stops_at_a_sink_failure_and_the_next_plan_resumes() -> TestResult {
         put_price(&store, "gpt-b", "s-b", 100, std_prices()).await?;
         let cands = [c4k("gpt-a"), c4k("gpt-b")];
         let p1 = qplan(&store, &["gpt-a", "gpt-b"], &cands, 200).await?;
-        let (ch, cat1, u200) = (qiniu(), FakeCatalog::new(Some("gpt-b")), UnixMillis(200));
+        let (ch, cat1, u200) = (qiniu(), FakeCatalog::new(Some("gpt-b")), millis(200));
         let err = store.apply_listing(&cat1, &ch, &p1, u200).await;
         assert!(matches!(err, Err(ApplyError::Sink(_))));
         assert_eq!(store.listing_records(&ch).await?.len(), 1);
@@ -3759,7 +3724,7 @@ fn apply_stops_at_the_first_failure_of_either_write() -> TestResult {
         put_price(&store, "gpt-b", "s-b", 100, std_prices()).await?;
         let cands = [c4k("gpt-a"), c4k("gpt-b")];
         let p1 = qplan(&store, &["gpt-a", "gpt-b"], &cands, 200).await?;
-        let (ch, first, u200) = (qiniu(), FakeCatalog::new(Some("gpt-a")), UnixMillis(200));
+        let (ch, first, u200) = (qiniu(), FakeCatalog::new(Some("gpt-a")), millis(200));
         let sink_err = store.apply_listing(&first, &ch, &p1, u200).await;
         assert!(matches!(sink_err, Err(ApplyError::Sink(_))));
         assert_eq!(first.writes(), 0);
@@ -3784,7 +3749,7 @@ fn apply_validates_everything_before_writing() -> TestResult {
     use StoreError::{ClockOutOfRange, MinorOutOfRange};
     run_pg(async {
         let store = fresh_store().await?;
-        let (ch, cat, u200) = (qiniu(), FakeCatalog::new(None), UnixMillis(200));
+        let (ch, cat, u200) = (qiniu(), FakeCatalog::new(None), millis(200));
         let bad = ListingPlan {
             changes: vec![
                 chg("gpt-a", ListingAction::Listed, 4096),
@@ -3800,7 +3765,7 @@ fn apply_validates_everything_before_writing() -> TestResult {
             changes: vec![chg("gpt-a", ListingAction::Listed, 4096)],
             skipped: Vec::new(),
         };
-        let too_big = UnixMillis(above_i64());
+        let too_big = millis(above_i64());
         let err_c = store.apply_listing(&cat, &ch, &ok, too_big).await;
         assert!(matches!(err_c, Err(ApplyError::Store(ClockOutOfRange))));
         assert_eq!(cat.writes(), 0);
@@ -3813,7 +3778,7 @@ fn apply_validates_everything_before_writing() -> TestResult {
 fn apply_rejects_bad_names_before_writing() -> TestResult {
     run_pg(async {
         let store = fresh_store().await?;
-        let (ch, cat, u200) = (qiniu(), FakeCatalog::new(None), UnixMillis(200));
+        let (ch, cat, u200) = (qiniu(), FakeCatalog::new(None), millis(200));
         let plan = |model: &str| ListingPlan {
             changes: vec![
                 chg("gpt-a", ListingAction::Listed, 4096),
@@ -3829,13 +3794,13 @@ fn apply_rejects_bad_names_before_writing() -> TestResult {
         let nul_model = store.apply_listing(&cat, &ch, &plan("gpt\0b"), u200).await;
         assert!(matches!(nul_model, Err(ApplyError::Store(StoreError::Nul))));
         let good = plan("gpt-b");
-        let empty_ch = ChannelId(String::new());
+        let empty_ch = channel_id("");
         let bad_empty = store.apply_listing(&cat, &empty_ch, &good, u200).await;
         assert!(matches!(
             bad_empty,
             Err(ApplyError::Store(StoreError::Empty))
         ));
-        let nul_ch = ChannelId("q\0x".into());
+        let nul_ch = channel_id("q\0x");
         let bad_nul = store.apply_listing(&cat, &nul_ch, &good, u200).await;
         assert!(matches!(bad_nul, Err(ApplyError::Store(StoreError::Nul))));
         assert_eq!(cat.writes(), 0);
@@ -3977,16 +3942,16 @@ fn pending_confirmations_unique_index_guards_candidates_only() -> TestResult {
         assert_eq!(count(pool, "pending_confirmations").await, 6);
         let dup_entry = PendingConfirmation {
             id: "p-dup-api".into(),
-            channel: ChannelId("qiniu".into()),
-            model: ModelId("gpt-4o-mini".into()),
-            candidate_at: Some(UnixMillis(200)),
-            created_at: UnixMillis(200),
+            channel: channel_id("qiniu"),
+            model: mid("gpt-4o-mini"),
+            candidate_at: Some(millis(200)),
+            created_at: millis(200),
             reasons: vec!["price_change:input".into()],
         };
         assert_err_code(store.insert_pending(&dup_entry).await, "duplicate");
         let same_id = PendingConfirmation {
             id: "p-1".into(),
-            candidate_at: Some(UnixMillis(999)),
+            candidate_at: Some(millis(999)),
             ..dup_entry
         };
         assert_err_code(store.insert_pending(&same_id).await, "id");
@@ -4203,7 +4168,7 @@ fn review_candidate_queue_waits_for_the_candidate_lock_then_sees_the_promotion()
         let (holder, runner, pid) = shadowed_stores(&store).await?;
         let (ch, m) = (&cand.channel, &cand.model);
         let mut hold = holder.pool().begin().await?;
-        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, UnixMillis(at)).await)?;
+        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, millis(at)).await)?;
         let holder_pid = backend_pid(&mut hold).await?;
         let sink = std::sync::Arc::new(WriteAlertSink::new(Vec::new()));
         let blocked = {
@@ -4239,7 +4204,7 @@ fn review_candidate_pass_waits_for_the_candidate_lock_and_audits_the_new_pending
         let (holder, runner, pid) = shadowed_stores(&store).await?;
         let (ch, m) = (&cand.channel, &cand.model);
         let mut hold = holder.pool().begin().await?;
-        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, UnixMillis(at)).await)?;
+        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, millis(at)).await)?;
         let holder_pid = backend_pid(&mut hold).await?;
         let passing = {
             let input = check(
@@ -4333,7 +4298,7 @@ fn a_legacy_locker_waits_for_a_holder_of_the_candidate_locks() -> TestResult {
         let key = "5:qiniu:11:gpt-4o-mini:7004";
         let mut hold = store.pool().begin().await?;
         let (ch, m) = (&cand.channel, &cand.model);
-        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, UnixMillis(at)).await)?;
+        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, millis(at)).await)?;
         let holder_pid = backend_pid(&mut hold).await?;
         let legacy = tokio::spawn(async move {
             let mut tx = waiter.pool().begin().await?;
@@ -4358,7 +4323,7 @@ fn candidate_lock_takes_the_ef0ef9a_legacy_key_and_the_namespaced_key() -> TestR
         let (store, _, cand) = seed_price_drop_at(at).await?;
         let (ch, m) = (&cand.channel, &cand.model);
         let mut hold = store.pool().begin().await?;
-        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, UnixMillis(at)).await)?;
+        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, millis(at)).await)?;
         let mut taken: Vec<i64> = sqlx::query_scalar(concat!(
             "SELECT ((classid::bigint << 32) | objid::bigint) FROM pg_catalog.pg_locks ",
             "WHERE pid = pg_catalog.pg_backend_pid() AND locktype = 'advisory' AND granted",
@@ -4390,7 +4355,7 @@ fn review_candidate_sees_a_committed_promotion_even_when_the_default_isolation_i
             .await?;
         let (ch, m) = (&cand.channel, &cand.model);
         let mut hold = store.pool().begin().await?;
-        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, UnixMillis(at)).await)?;
+        pv_ok(crate::store::lock_candidate(&mut hold, ch, m, millis(at)).await)?;
         let holder_pid = backend_pid(&mut hold).await?;
         let blocked = {
             let input = check(
@@ -4440,7 +4405,7 @@ fn candidate_lock_keys_ignore_a_text_domain_that_shadows_the_builtin_type() -> T
             "the shadowing domain must truncate unqualified text casts"
         );
         let (ch, m) = (&cand.channel, &cand.model);
-        pv_ok(crate::store::lock_candidate(&mut tx, ch, m, UnixMillis(at)).await)?;
+        pv_ok(crate::store::lock_candidate(&mut tx, ch, m, millis(at)).await)?;
         let pid = backend_pid(&mut tx).await?;
         let keys = [
             format!("{evil}:5:qiniu:11:gpt-4o-mini:{at}"),
@@ -4519,7 +4484,7 @@ fn review_candidate_releases_the_candidate_locks_on_every_outcome() -> TestResul
         drop(conn);
         let mut other = store.pool().begin().await?;
         let (ch_id, m_id) = (&cand.channel, &cand.model);
-        let locking = crate::store::lock_candidate(&mut other, ch_id, m_id, UnixMillis(at));
+        let locking = crate::store::lock_candidate(&mut other, ch_id, m_id, millis(at));
         let waited = tokio::time::timeout(std::time::Duration::from_secs(10), locking).await;
         pv_ok(waited.expect("other backend lock timed out"))?;
         let other_pid = backend_pid(&mut other).await?;
@@ -4547,12 +4512,12 @@ fn review_candidate_recheck_returns_promoted_when_live_row_exists_before_enqueue
         let (runner, pid) = single_connection_store(current_schema(&store).await?).await?;
         let ch = format!("qiniu-{pid}");
         let mut cand = selling("c-zero", at, prices(Currency::Usd, 0, 0, 100));
-        cand.channel = ChannelId(ch.clone());
+        cand.channel = channel_id(&ch);
         pv_ok(store.insert_candidate(cand.clone()).await)?;
         pv_ok(store.insert_selling(cand.clone()).await)?;
         let strict = ChangeThreshold::default();
         let verdict = runner
-            .evaluate_candidate(&cand.channel, &cand.model, UnixMillis(at), strict)
+            .evaluate_candidate(&cand.channel, &cand.model, millis(at), strict)
             .await?;
         assert!(matches!(
             verdict,
@@ -4581,10 +4546,10 @@ fn review_candidate_recheck_returns_promoted_when_live_row_exists_before_enqueue
 fn candidate_locks_of_different_candidates_do_not_block_each_other() -> TestResult {
     run_pg(async {
         let store = fresh_store().await?;
-        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
+        let (ch, m) = (channel_id("qiniu"), mid("gpt-4o-mini"));
         let mut hold = store.pool().begin().await?;
-        pv_ok(crate::store::lock_candidate(&mut hold, &ch, &m, UnixMillis(7_007)).await)?;
-        let (other_ch, other_m) = (ChannelId("direct".into()), ModelId("gpt-4o".into()));
+        pv_ok(crate::store::lock_candidate(&mut hold, &ch, &m, millis(7_007)).await)?;
+        let (other_ch, other_m) = (channel_id("direct"), mid("gpt-4o"));
         let others = [
             (&ch, &m, 7_008),
             (&other_ch, &m, 7_007),
@@ -4592,7 +4557,7 @@ fn candidate_locks_of_different_candidates_do_not_block_each_other() -> TestResu
         ];
         for (channel, model, at) in others {
             let mut tx = store.pool().begin().await?;
-            let locking = crate::store::lock_candidate(&mut tx, channel, model, UnixMillis(at));
+            let locking = crate::store::lock_candidate(&mut tx, channel, model, millis(at));
             let waited = tokio::time::timeout(std::time::Duration::from_secs(10), locking).await;
             pv_ok(waited.expect("a different candidate must not wait for the held lock"))?;
         }
@@ -4650,7 +4615,7 @@ fn review_candidate_queues_a_blocked_candidate_when_another_row_is_live_at_its_t
         let (store, old, cand) = seed_price_drop().await?;
         let manual = SellingPriceVersion {
             id: SellingPriceVersionId("s-200".into()),
-            effective_at: UnixMillis(200),
+            effective_at: millis(200),
             ..old
         };
         pv_ok(store.insert_selling(manual.clone()).await)?;
@@ -4666,7 +4631,7 @@ fn review_candidate_queues_a_blocked_candidate_when_another_row_is_live_at_its_t
         let ReviewOutcome::Queued(entry) = got else {
             panic!("expected queued, got {got:?}");
         };
-        assert_eq!(entry.candidate_at, Some(UnixMillis(200)));
+        assert_eq!(entry.candidate_at, Some(millis(200)));
         assert_eq!(pv_ok(store.pending_confirmations().await)?, vec![entry]);
         assert_eq!(
             selling_row(&store, &cand.channel, &cand.model, 200).await,
@@ -4684,28 +4649,20 @@ fn pending_conflict_recovery_reads_existing_and_preserves_errors() -> TestResult
         let pool = store.pool();
         insert_raw_pending(pool, "q-sql", "qiniu", "gpt-4o-mini", Some(200)).await?;
         insert_raw_pending(pool, "q-null", "qiniu", "gpt-4o", None).await?;
-        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
-        let other_m = ModelId("gpt-4o".into());
-        let found = pv_ok(store.pending_by_candidate(&ch, &m, UnixMillis(200)).await)?;
+        let (ch, m) = (channel_id("qiniu"), mid("gpt-4o-mini"));
+        let other_m = mid("gpt-4o");
+        let found = pv_ok(store.pending_by_candidate(&ch, &m, millis(200)).await)?;
         let existing = found.expect("existing pending");
         assert_eq!(existing.id, "q-sql");
-        let other_got = store
-            .pending_by_candidate(&ch, &other_m, UnixMillis(200))
-            .await;
+        let other_got = store.pending_by_candidate(&ch, &other_m, millis(200)).await;
         assert_eq!(pv_ok(other_got)?, None);
-        let empty_ch = ChannelId(String::new());
-        let nul_m = ModelId("gpt\0x".into());
-        let bad_empty = store
-            .pending_by_candidate(&empty_ch, &m, UnixMillis(200))
-            .await;
+        let empty_ch = channel_id("");
+        let nul_m = mid("gpt\0x");
+        let bad_empty = store.pending_by_candidate(&empty_ch, &m, millis(200)).await;
         assert_err_code(bad_empty, "empty");
-        let bad_nul = store
-            .pending_by_candidate(&ch, &nul_m, UnixMillis(200))
-            .await;
+        let bad_nul = store.pending_by_candidate(&ch, &nul_m, millis(200)).await;
         assert_err_code(bad_nul, "nul");
-        let bad_clock = store
-            .pending_by_candidate(&ch, &m, UnixMillis(u64::MAX))
-            .await;
+        let bad_clock = store.pending_by_candidate(&ch, &m, millis(u64::MAX)).await;
         assert_err_code(bad_clock, "clock");
 
         let sink = WriteAlertSink::new(Vec::new());
@@ -4713,8 +4670,8 @@ fn pending_conflict_recovery_reads_existing_and_preserves_errors() -> TestResult
             id: "q-race".into(),
             channel: ch.clone(),
             model: m.clone(),
-            candidate_at: Some(UnixMillis(200)),
-            created_at: UnixMillis(200),
+            candidate_at: Some(millis(200)),
+            created_at: millis(200),
             reasons: vec!["price_change:input".into()],
         };
         assert_err_code(store.insert_pending(&dup).await, "duplicate");
@@ -4723,7 +4680,7 @@ fn pending_conflict_recovery_reads_existing_and_preserves_errors() -> TestResult
         assert_eq!(count(pool, "pending_confirmations").await, 2);
         let same_id = PendingConfirmation {
             id: "q-sql".into(),
-            candidate_at: Some(UnixMillis(300)),
+            candidate_at: Some(millis(300)),
             ..dup
         };
         let id_err = store.insert_pending_or_existing(same_id, &sink).await;
@@ -4734,13 +4691,13 @@ fn pending_conflict_recovery_reads_existing_and_preserves_errors() -> TestResult
         assert_eq!(alert_text(sink)?, "");
 
         let orig = || PriceVersionError::Rejected(PriceVersionRejection::DuplicateEffectiveAt);
-        let u200 = UnixMillis(200);
+        let u200 = millis(200);
         let got = store
             .pending_after_conflict("q-race", &ch, &m, u200, orig())
             .await?;
         assert_eq!(got, ReviewOutcome::Queued(existing));
         let missing = store
-            .pending_after_conflict("q-race", &ch, &m, UnixMillis(999), orig())
+            .pending_after_conflict("q-race", &ch, &m, millis(999), orig())
             .await;
         let Err(PromoteError::Store(err)) = missing else {
             panic!("expected original duplicate error, got {missing:?}");
@@ -4774,10 +4731,10 @@ fn pending_row(
 ) -> PendingConfirmation {
     PendingConfirmation {
         id: id.into(),
-        channel: ChannelId(channel.into()),
-        model: ModelId(model.into()),
+        channel: channel_id(channel),
+        model: mid(model),
         candidate_at: candidate_at.map(UnixMillis),
-        created_at: UnixMillis(created_at),
+        created_at: millis(created_at),
         reasons: reasons.iter().map(|reason| (*reason).to_owned()).collect(),
     }
 }
@@ -4794,11 +4751,7 @@ async fn assert_latest_pending_input_validation(store: &PostgresPriceVersions) {
     ];
     for (chan, mdl, ts, want) in cases {
         let res = store
-            .latest_pending_candidate(
-                &ChannelId(chan.into()),
-                &ModelId(mdl.into()),
-                UnixMillis(ts),
-            )
+            .latest_pending_candidate(&channel_id(chan), &mid(mdl), millis(ts))
             .await;
         assert_err_code(res, want);
     }
@@ -4842,15 +4795,15 @@ async fn seed_latest_pending_non_matching(
 fn latest_pending_candidate_filters_by_key_time_and_non_null() -> TestResult {
     run_pg(async {
         let store = fresh_store().await?;
-        let target_chan = ChannelId("qiniu".into());
-        let foreign_chan = ChannelId("other-ch".into());
-        let target_model = ModelId("gpt-4o".into());
-        let foreign_model = ModelId("gpt-4o-mini".into());
+        let target_chan = channel_id("qiniu");
+        let foreign_chan = channel_id("other-ch");
+        let target_model = mid("gpt-4o");
+        let foreign_model = mid("gpt-4o-mini");
 
         assert_eq!(
             pv_ok(
                 store
-                    .latest_pending_candidate(&target_chan, &target_model, UnixMillis(1_000))
+                    .latest_pending_candidate(&target_chan, &target_model, millis(1_000))
                     .await
             )?,
             None
@@ -4860,7 +4813,7 @@ fn latest_pending_candidate_filters_by_key_time_and_non_null() -> TestResult {
         assert_eq!(
             pv_ok(
                 store
-                    .latest_pending_candidate(&target_chan, &target_model, UnixMillis(1_000))
+                    .latest_pending_candidate(&target_chan, &target_model, millis(1_000))
                     .await
             )?,
             None
@@ -4907,7 +4860,7 @@ fn latest_pending_candidate_filters_by_key_time_and_non_null() -> TestResult {
         for (ts, want) in expected {
             let got = pv_ok(
                 store
-                    .latest_pending_candidate(&target_chan, &target_model, UnixMillis(ts))
+                    .latest_pending_candidate(&target_chan, &target_model, millis(ts))
                     .await,
             )?;
             assert_eq!(got.as_ref(), want, "at={ts}");
@@ -4916,7 +4869,7 @@ fn latest_pending_candidate_filters_by_key_time_and_non_null() -> TestResult {
         assert_eq!(
             pv_ok(
                 store
-                    .latest_pending_candidate(&foreign_chan, &target_model, UnixMillis(1_000))
+                    .latest_pending_candidate(&foreign_chan, &target_model, millis(1_000))
                     .await
             )?,
             Some(other_ch_row)
@@ -4924,7 +4877,7 @@ fn latest_pending_candidate_filters_by_key_time_and_non_null() -> TestResult {
         assert_eq!(
             pv_ok(
                 store
-                    .latest_pending_candidate(&target_chan, &foreign_model, UnixMillis(1_000))
+                    .latest_pending_candidate(&target_chan, &foreign_model, millis(1_000))
                     .await
             )?,
             Some(other_mdl_row)
@@ -4933,9 +4886,9 @@ fn latest_pending_candidate_filters_by_key_time_and_non_null() -> TestResult {
             pv_ok(
                 store
                     .latest_pending_candidate(
-                        &ChannelId("absent-ch".into()),
+                        &channel_id("absent-ch"),
                         &target_model,
-                        UnixMillis(1_000),
+                        millis(1_000),
                     )
                     .await
             )?,
@@ -5015,12 +4968,12 @@ fn latest_pending_candidate_uses_partial_unique_index_without_seq_scan() -> Test
             .execute(pool)
             .await?;
 
-        let target_chan = ChannelId("qiniu".into());
-        let target_model = ModelId("gpt-4o".into());
+        let target_chan = channel_id("qiniu");
+        let target_model = mid("gpt-4o");
         assert_eq!(
             pv_ok(
                 store
-                    .latest_pending_candidate(&target_chan, &target_model, UnixMillis(250))
+                    .latest_pending_candidate(&target_chan, &target_model, millis(250))
                     .await
             )?,
             Some(older)
@@ -5028,7 +4981,7 @@ fn latest_pending_candidate_uses_partial_unique_index_without_seq_scan() -> Test
         assert_eq!(
             pv_ok(
                 store
-                    .latest_pending_candidate(&target_chan, &target_model, UnixMillis(500))
+                    .latest_pending_candidate(&target_chan, &target_model, millis(500))
                     .await
             )?,
             Some(latest)
@@ -5036,11 +4989,7 @@ fn latest_pending_candidate_uses_partial_unique_index_without_seq_scan() -> Test
         assert_eq!(
             pv_ok(
                 store
-                    .latest_pending_candidate(
-                        &target_chan,
-                        &ModelId("gpt-missing".into()),
-                        UnixMillis(500),
-                    )
+                    .latest_pending_candidate(&target_chan, &mid("gpt-missing"), millis(500),)
                     .await
             )?,
             None
@@ -5049,9 +4998,9 @@ fn latest_pending_candidate_uses_partial_unique_index_without_seq_scan() -> Test
             pv_ok(
                 store
                     .latest_pending_candidate(
-                        &ChannelId("ch-missing".into()),
+                        &channel_id("ch-missing"),
                         &target_model,
-                        UnixMillis(500),
+                        millis(500),
                     )
                     .await
             )?,
@@ -5093,8 +5042,8 @@ fn pending_conflict_read_back_prefers_the_id_hit_over_the_candidate_row() -> Tes
         ))
         .execute(pool)
         .await?;
-        let (ch, m) = (ChannelId("qiniu".into()), ModelId("gpt-4o-mini".into()));
-        let (u200, orig) = (UnixMillis(200), || {
+        let (ch, m) = (channel_id("qiniu"), mid("gpt-4o-mini"));
+        let (u200, orig) = (millis(200), || {
             PriceVersionError::Rejected(PriceVersionRejection::DuplicateEffectiveAt)
         });
         let mut late = pool.begin().await?;
@@ -5126,8 +5075,8 @@ fn pending_entry(id: &str, cand: &SellingPriceVersion, at: u64) -> PendingConfir
         id: id.into(),
         channel: cand.channel.clone(),
         model: cand.model.clone(),
-        candidate_at: Some(UnixMillis(at)),
-        created_at: UnixMillis(900),
+        candidate_at: Some(millis(at)),
+        created_at: millis(900),
         reasons: vec!["price_change:input".into()],
     }
 }
@@ -5150,13 +5099,13 @@ fn enqueue_checks_pending_rows_before_the_live_price() -> TestResult {
             .await?;
         assert_eq!(second, ReviewOutcome::Promoted(cand.clone()));
         let late = store
-            .enqueue_candidate(&pending_entry("q-3", &cand, 7_007), UnixMillis(7_007))
+            .enqueue_candidate(&pending_entry("q-3", &cand, 7_007), millis(7_007))
             .await;
         assert!(
             matches!(late, Ok(crate::store::CandidateEnqueue::Existing(ref e)) if *e == pending)
         );
         let same_id = store
-            .enqueue_candidate(&pending_entry("q-1", &cand, 7_007), UnixMillis(7_007))
+            .enqueue_candidate(&pending_entry("q-1", &cand, 7_007), millis(7_007))
             .await;
         assert!(matches!(
             same_id,
@@ -5168,7 +5117,7 @@ fn enqueue_checks_pending_rows_before_the_live_price() -> TestResult {
             .await?;
         assert_eq!(done, ReviewOutcome::Promoted(live.clone()));
         let none = other
-            .enqueue_candidate(&pending_entry("q-5", &live, 7_008), UnixMillis(7_008))
+            .enqueue_candidate(&pending_entry("q-5", &live, 7_008), millis(7_008))
             .await;
         assert!(matches!(none, Ok(crate::store::CandidateEnqueue::Promoted(ref v)) if *v == live));
         Ok(())
@@ -5229,7 +5178,7 @@ fn review_candidate_auto_promotes_queued_candidate_with_audit_and_is_idempotent(
         assert_eq!(audit_rows(store.pool()).await?, vec![want_row.clone()]);
 
         let pool = store.pool();
-        let (u200, umax) = (UnixMillis(200), UnixMillis(u64::MAX));
+        let (u200, umax) = (millis(200), millis(u64::MAX));
         let idem = crate::store::record_auto_promotion(pool, "q-1", &cand, "q-direct", u200).await;
         pv_ok(idem)?;
         assert_eq!(audit_rows(pool).await?, vec![want_row]);
@@ -5271,7 +5220,7 @@ fn review_candidate_skips_audit_without_pending_or_after_manual_confirm() -> Tes
         let c_block = check("q-m1", 200, ok_f, mapped, strict);
         let r_block = store_manual.review_candidate(&c_block, &sink).await?;
         assert!(matches!(r_block, ReviewOutcome::Queued(_)));
-        let u200 = UnixMillis(200);
+        let u200 = millis(200);
         let confirmed = store_manual.confirm_candidate(ch, m, u200, u200).await?;
         assert_eq!(confirmed, cand_manual);
         let c_recheck = check("q-m2", 200, ok_f, mapped, wide);
@@ -5294,15 +5243,9 @@ fn selling_and_candidate_rows_keep_cost_apart_from_selling() -> TestResult {
         let (ch, m) = (row.channel.clone(), row.model.clone());
         pv_ok(store.insert_selling(row.clone()).await)?;
         pv_ok(store.insert_candidate(row.clone()).await)?;
-        assert_eq!(
-            pv_ok(store.selling_at(&ch, &m, UnixMillis(100)).await)?,
-            row
-        );
-        assert_eq!(
-            pv_ok(store.candidate_at(&ch, &m, UnixMillis(100)).await)?,
-            row
-        );
-        let table = pv_ok(store.selling_table_at(&ch, UnixMillis(100)).await)?;
+        assert_eq!(pv_ok(store.selling_at(&ch, &m, millis(100)).await)?, row);
+        assert_eq!(pv_ok(store.candidate_at(&ch, &m, millis(100)).await)?, row);
+        let table = pv_ok(store.selling_table_at(&ch, millis(100)).await)?;
         assert_eq!(table, [row.clone()]);
         let mut mixed = selling("s-mixed", 200, prices(Currency::Usd, 105, 21, 420));
         mixed.cost.output.currency = Currency::Cny;
@@ -5321,10 +5264,7 @@ fn selling_and_candidate_rows_keep_cost_apart_from_selling() -> TestResult {
             .execute(store.pool())
             .await?;
         sqlx::query(bad).execute(store.pool()).await?;
-        expect_code(
-            store.candidate_at(&ch, &m, UnixMillis(100)).await,
-            "corrupt",
-        );
+        expect_code(store.candidate_at(&ch, &m, millis(100)).await, "corrupt");
         Ok(())
     })
 }
@@ -5636,8 +5576,8 @@ async fn assert_null_candidate_index(pool: &sqlx::PgPool) {
 }
 
 async fn assert_numeric_suffix_input_validation(store: &PostgresPriceVersions) {
-    let ch = ChannelId("ch-qiniu-1".into());
-    let model = ModelId("*".into());
+    let ch = channel_id("ch-qiniu-1");
+    let model = mid("*");
     let fetch = [BlockReason::FetchFailed];
     let cases = [
         ("", "*", &fetch[..], "p:", "empty"),
@@ -5650,12 +5590,7 @@ async fn assert_numeric_suffix_input_validation(store: &PostgresPriceVersions) {
     ];
     for (c, m, reasons, prefix, want) in cases {
         let res = store
-            .has_pending_without_candidate_numeric_suffix(
-                &ChannelId(c.into()),
-                &ModelId(m.into()),
-                reasons,
-                prefix,
-            )
+            .has_pending_without_candidate_numeric_suffix(&channel_id(c), &mid(m), reasons, prefix)
             .await;
         assert_err_code(res, want);
     }
@@ -5761,9 +5696,9 @@ const NUMERIC_SUFFIX_NEGATIVES: [(&str, &str, &str, Option<i64>, &str); 12] = [
 
 async fn assert_numeric_suffix_utf8_and_special(store: &PostgresPriceVersions) -> TestResult {
     let pool = store.pool();
-    let star = ModelId("*".into());
+    let star = mid("*");
     let fetch = [BlockReason::FetchFailed];
-    let utf8 = ChannelId("渠".into());
+    let utf8 = channel_id("渠");
     insert_raw_pending_with_reason(
         pool,
         "onboard:fetch:1:渠:*:7",
@@ -5814,7 +5749,7 @@ async fn assert_numeric_suffix_utf8_and_special(store: &PostgresPriceVersions) -
     assert!(pv_ok(
         store
             .has_pending_without_candidate_numeric_suffix(
-                &ChannelId("a:b%_\\".into()),
+                &channel_id("a:b%_\\"),
                 &star,
                 &fetch,
                 "onboard:fetch:6:a:b%_\\:*:",
@@ -5833,9 +5768,9 @@ fn pending_numeric_suffix_matches_only_target_null_candidate_rows() -> TestResul
         for (id, channel, model, candidate_at, reasons) in NUMERIC_SUFFIX_NEGATIVES {
             insert_raw_pending_with_reason(pool, id, channel, model, candidate_at, reasons).await?;
         }
-        let star = ModelId("*".into());
+        let star = mid("*");
         let fetch = [BlockReason::FetchFailed];
-        let ch2 = ChannelId("ch-qiniu-2".into());
+        let ch2 = channel_id("ch-qiniu-2");
         assert!(!pv_ok(
             store
                 .has_pending_without_candidate_numeric_suffix(
@@ -5920,12 +5855,12 @@ fn pending_numeric_suffix_query_uses_partial_index_without_seq_scan() -> TestRes
         sqlx::query("ANALYZE pending_confirmations")
             .execute(pool)
             .await?;
-        let star = ModelId("*".into());
+        let star = mid("*");
         let fetch = [BlockReason::FetchFailed];
         assert!(pv_ok(
             store
                 .has_pending_without_candidate_numeric_suffix(
-                    &ChannelId("ch-qiniu-1".into()),
+                    &channel_id("ch-qiniu-1"),
                     &star,
                     &fetch,
                     "onboard:fetch:10:ch-qiniu-1:*:",
@@ -5935,7 +5870,7 @@ fn pending_numeric_suffix_query_uses_partial_index_without_seq_scan() -> TestRes
         assert!(!pv_ok(
             store
                 .has_pending_without_candidate_numeric_suffix(
-                    &ChannelId("ch-qiniu-2".into()),
+                    &channel_id("ch-qiniu-2"),
                     &star,
                     &fetch,
                     "onboard:fetch:10:ch-qiniu-2:*:",
