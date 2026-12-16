@@ -192,7 +192,7 @@ impl PostgresPriceVersions {
             for (model, &(action, max_output_tokens)) in &state {
                 let still_offered = offered.iter().any(|item| item.0 == *model);
                 if action == ListingAction::Listed && !still_offered {
-                    let model = ModelId(model.clone());
+                    let model = ModelId::new(model.clone());
                     let action = ListingAction::Delisted;
                     changes.push(ListingChange {
                         model,

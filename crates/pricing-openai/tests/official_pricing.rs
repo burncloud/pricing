@@ -91,10 +91,7 @@ fn run<F: Future<Output = TestResult>>(future: F) -> TestResult {
     rt.block_on(future)
 }
 fn usd(milli: u64) -> Money {
-    Money {
-        currency: Currency::Usd,
-        minor_units: milli * 1_000_000,
-    }
+    Money::new(Currency::Usd, milli * 1_000_000)
 }
 fn ctx(v: [u64; 5]) -> ContextTokenPrices {
     let o = |x| (x > 0).then(|| usd(x));
@@ -111,7 +108,7 @@ fn written(n: usize, unchanged: usize) -> Result<RunOutcome, &'static str> {
     Ok(RunOutcome::Written { written, unchanged })
 }
 fn rec(k: &str, v: Val, t: u64) -> Result<(Key, Val, Ms), ConfigError> {
-    Ok((Key::new(k)?, v, Ms(t)))
+    Ok((Key::new(k)?, v, Ms::new(t)))
 }
 fn chk(input: &str, ok: fn(&ParseError) -> bool) {
     let res = parse_official_pricing(input);
@@ -129,7 +126,7 @@ fn pop(q: &Mutex<VecDeque<Result<String, String>>>) -> Result<String, String> {
 struct FixedClock(Mutex<u64>);
 impl Clock for FixedClock {
     fn now(&self) -> Ms {
-        Ms(*lock(&self.0))
+        Ms::new(*lock(&self.0))
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -300,8 +297,8 @@ fn official_price_sink_bridges_price_versions_and_rejects_lossy_categories() -> 
     use FailureReason as Fr;
     use LossyPriceError::UnsupportedCategories as Uc;
     use OfficialSinkError::Lossy;
-    let empty_res = OfficialPriceSink::new(MemPv::default(), VersionOrigin(String::new()));
-    let nul_res = OfficialPriceSink::new(MemPv::default(), VersionOrigin("a\0b".to_owned()));
+    let empty_res = OfficialPriceSink::new(MemPv::default(), VersionOrigin::new(String::new()));
+    let nul_res = OfficialPriceSink::new(MemPv::default(), VersionOrigin::new("a\0b".to_owned()));
     assert_eq!(empty_res.err(), Some(ConfigError::EmptyOrigin));
     assert_eq!(nul_res.err(), Some(ConfigError::NulInOrigin));
     run(async {
@@ -315,7 +312,7 @@ fn official_price_sink_bridges_price_versions_and_rejects_lossy_categories() -> 
             Ok(FIXTURE.to_owned()),
         ]));
         let src = OpenAiPricingSource::new(SourceId::new(OPENAI_SOURCE_ID)?, || ready(pop(&q)));
-        let origin = VersionOrigin("openai-pricing-md".to_owned());
+        let origin = VersionOrigin::new("openai-pricing-md".to_owned());
         let sink = OfficialPriceSink::new(MemPv::default(), origin)?;
         let (fs, clk) = (RecordingFailureSink::new(), FixedClock(Mutex::new(10_000)));
         assert_eq!(run_once(&src, &sink, &fs, &clk).await, written(3, 0)?);
@@ -342,14 +339,46 @@ fn official_price_sink_bridges_price_versions_and_rejects_lossy_categories() -> 
     })
 }
 #[test]
+fn sink_preserves_duplicate_error_and_checks_currency_before_eliding_missing_cache() -> TestResult {
+    run(async {
+        let origin = VersionOrigin::new("openai-pricing-md".to_owned());
+        let sink = OfficialPriceSink::new(MemPv::default(), origin)?;
+        let (key, value, at) = rec("gpt-4o", simple(100, 0, 200), 1)?;
+        sink.write(key.clone(), value, at).await?;
+        assert_eq!(sink.current(&key, at).await?, Some(value));
+        assert_eq!(
+            sink.write(key.clone(), value, at).await,
+            Err(OfficialSinkError::Store(Pve::Rejected(
+                Pvr::DuplicateEffectiveAt
+            )))
+        );
+        lock(&sink.store().0)[0].prices.cached_input.currency = Currency::Cny;
+        assert_eq!(
+            sink.current(&key, at).await,
+            Err(OfficialSinkError::Lossy(
+                key,
+                LossyPriceError::MixedCurrency
+            ))
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn model_key_formatting_and_to_token_prices_reject_each_lossy_and_mixed_case() -> TestResult {
     let key = Key::new("gpt-4o")?;
     assert_eq!(key.as_str(), "gpt-4o");
     assert_eq!(key.to_string(), "gpt-4o");
-    let cny = |milli: u64| Money {
-        currency: Currency::Cny,
-        minor_units: milli * 1_000_000,
-    };
+    let cny = |milli: u64| Money::new(Currency::Cny, milli * 1_000_000);
+    let cny_prices = Val::new(
+        ContextTokenPrices::new(cny(100), None, cny(200), None, None),
+        None,
+    )
+    .to_token_prices()?;
+    assert_eq!(
+        (cny_prices.input, cny_prices.cached_input, cny_prices.output),
+        (cny(100), cny(0), cny(200))
+    );
     let only_long = Val::new(ctx([100, 10, 200, 0, 0]), Some(ctx([200, 20, 400, 0, 0])));
     let with_half_hour = Val::new(ctx([100, 10, 200, 50, 0]), None);
     let with_twelve_hour = Val::new(ctx([100, 10, 200, 0, 80]), None);

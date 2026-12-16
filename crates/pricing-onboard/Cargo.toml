@@ -8,9 +8,9 @@ publish.workspace = true
 description = "渠道登记后自动触发首次抓取（模型清单、官网全价版本与幂等上架）。"
 
 [dependencies]
-billing = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
-channel-registry = { git = "https://github.com/burncloud/supply", rev = "3321676d00276c359e5b15c012282b345d8926a3", version = "=0.1.0" }
-kernel = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
+billing = { git = "https://github.com/burncloud/next", rev = "c116e4136118963ee5096bfbc686dc7a9fdd500d", version = "=0.11.0" }
+channel-registry = { git = "https://github.com/burncloud/supply", rev = "d59664f816fadfb36f64a6e0baac15a46576b8d2", version = "=0.1.0" }
+kernel = { git = "https://github.com/burncloud/next", rev = "c116e4136118963ee5096bfbc686dc7a9fdd500d", version = "=0.11.0" }
 pricing-fetch = { path = "../pricing-fetch", version = "=0.1.0" }
 pricing-guard = { path = "../pricing-guard", version = "=0.1.0" }
 pricing-mapping = { path = "../pricing-mapping", version = "=0.2.1" }

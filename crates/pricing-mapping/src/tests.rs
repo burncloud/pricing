@@ -7,13 +7,16 @@ use crate::{
 };
 
 fn ch(id: &str) -> ChannelId {
-    ChannelId(id.to_owned())
+    ChannelId::new(id.to_owned())
 }
 fn cm(raw: &str) -> ChannelModelName {
     ChannelModelName::new(raw).expect("valid")
 }
 fn off(platform: &str, model: &str) -> OfficialModel {
-    OfficialModel::new(PlatformId(platform.to_owned()), ModelId(model.to_owned()))
+    OfficialModel::new(
+        PlatformId::new(platform.to_owned()),
+        ModelId::new(model.to_owned()),
+    )
 }
 fn rule(channel: &str, model: &str, platform: &str, target: &str) -> MappingRule {
     MappingRule::new(ch(channel), cm(model), off(platform, target))

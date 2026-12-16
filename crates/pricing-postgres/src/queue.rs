@@ -214,16 +214,14 @@ impl PostgresPriceVersions {
             .await
         {
             Ok(version) => Ok(ReviewOutcome::Promoted(version)),
-            Err(error) => match error {
-                PriceVersionError::Rejected(PriceVersionRejection::DuplicateEffectiveAt)
-                | PriceVersionError::Storage(StoreError::DuplicateId) => {
-                    self.already_promoted(check, PromoteError::Store(error))
-                        .await
-                }
-                other @ (PriceVersionError::Rejected(_) | PriceVersionError::Storage(_)) => {
-                    Err(PromoteError::Store(other))
-                }
-            },
+            Err(
+                error @ (PriceVersionError::Rejected(PriceVersionRejection::DuplicateEffectiveAt)
+                | PriceVersionError::Storage(StoreError::DuplicateId)),
+            ) => {
+                self.already_promoted(check, PromoteError::Store(error))
+                    .await
+            }
+            Err(error) => Err(PromoteError::Store(error)),
         }
     }
 

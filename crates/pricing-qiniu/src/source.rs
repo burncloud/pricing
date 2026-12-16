@@ -21,7 +21,7 @@ impl QiniuChannelKey {
     /// 转换为 `kernel::model::ChannelId`。
     #[must_use]
     pub fn to_channel_id(self) -> ChannelId {
-        ChannelId(QINIU_CHANNEL_ID.to_owned())
+        ChannelId::new(QINIU_CHANNEL_ID.to_owned())
     }
 }
 impl fmt::Display for QiniuChannelKey {

@@ -27,7 +27,7 @@ fn run(f: impl Future<Output = ()>) {
         .block_on(f);
 }
 fn ms(v: u64) -> UnixMillis {
-    UnixMillis(v)
+    UnixMillis::new(v)
 }
 fn iv(v: u64) -> FetchInterval {
     FetchInterval::from_millis(v).expect("iv")

@@ -102,10 +102,7 @@ fn parse_usd(raw: &str, line: usize, col: &'static str) -> Result<Money, ParseEr
     if minor_units == 0 {
         return Err(bad());
     }
-    Ok(Money {
-        currency: Currency::Usd,
-        minor_units,
-    })
+    Ok(Money::new(Currency::Usd, minor_units))
 }
 fn parse_opt(raw: &str, line: usize, col: &'static str) -> Result<Option<Money>, ParseError> {
     (raw != "-").then(|| parse_usd(raw, line, col)).transpose()

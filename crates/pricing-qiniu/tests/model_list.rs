@@ -71,7 +71,7 @@ fn known(value: u64) -> Result<MaxOutputTokens, Box<dyn Error>> {
     Ok(MaxOutputTokens::Known(nz(value)?))
 }
 fn official(platform: &str, model: &str) -> OfficialModel {
-    OfficialModel::new(PlatformId(platform.into()), ModelId(model.into()))
+    OfficialModel::new(PlatformId::new(platform.into()), ModelId::new(model.into()))
 }
 fn unmapped_no_match(channel: &ChannelId, name: &str) -> Result<UnmappedEntry, Box<dyn Error>> {
     let reason = UnmappedReason::NoExactMatch;
@@ -118,7 +118,7 @@ fn run<F: Future<Output = TestResult>>(future: F) -> TestResult {
 struct FixedClock(Mutex<u64>);
 impl Clock for FixedClock {
     fn now(&self) -> UnixMillis {
-        UnixMillis(*lock(&self.0))
+        UnixMillis::new(*lock(&self.0))
     }
 }
 struct MemSink(Mutex<SinkState>);
@@ -303,7 +303,10 @@ fn source_integrates_with_run_once() -> TestResult {
             "https://api.qnaigc.com/v1/models"
         );
         assert_eq!(QINIU_CHANNEL_KEY.as_str(), "qiniu");
-        assert_eq!(QINIU_CHANNEL_KEY.to_channel_id(), ChannelId("qiniu".into()));
+        assert_eq!(
+            QINIU_CHANNEL_KEY.to_channel_id(),
+            ChannelId::new("qiniu".into())
+        );
         assert_eq!(QINIU_CHANNEL_KEY.to_string(), "qiniu");
         let queue = Mutex::new(VecDeque::from([
             Ok(FIXTURE.to_owned()),
@@ -332,7 +335,7 @@ fn source_integrates_with_run_once() -> TestResult {
         assert_eq!(lock(&sink.0).0, Some(parse_qiniu_model_list(FIXTURE)?));
         assert_eq!(
             lock(&sink.0).1,
-            vec![(QINIU_CHANNEL_KEY, UnixMillis(1_000))]
+            vec![(QINIU_CHANNEL_KEY, UnixMillis::new(1_000))]
         );
         assert_eq!(fs.take(), Vec::new());
         *lock(&clk.0) = 2_000;
@@ -344,7 +347,7 @@ fn source_integrates_with_run_once() -> TestResult {
         let err = SourceError::Fetch("timeout".into());
         assert_eq!(
             (f1.len(), &f1[0].source, f1[0].at),
-            (1, &sid, UnixMillis(3_000))
+            (1, &sid, UnixMillis::new(3_000))
         );
         assert_eq!(f1[0].reason, FailureReason::Source(err));
         *lock(&clk.0) = 4_000;
@@ -366,7 +369,7 @@ fn source_integrates_with_run_once() -> TestResult {
             ),
             (8_000, list_json(&[])),
         ];
-        let mut writes = vec![(QINIU_CHANNEL_KEY, UnixMillis(1_000))];
+        let mut writes = vec![(QINIU_CHANNEL_KEY, UnixMillis::new(1_000))];
         let expected_written = RunOutcome::Written {
             written,
             unchanged: 0,
@@ -375,7 +378,7 @@ fn source_integrates_with_run_once() -> TestResult {
             lock(&queue).push_back(Ok(body.clone()));
             *lock(&clk.0) = ts;
             assert_eq!(run_once(&src, &sink, &fs, &clk).await, expected_written);
-            writes.push((QINIU_CHANNEL_KEY, UnixMillis(ts)));
+            writes.push((QINIU_CHANNEL_KEY, UnixMillis::new(ts)));
             assert_eq!(lock(&sink.0).0, Some(parse_qiniu_model_list(&body)?));
             assert_eq!(lock(&sink.0).1, writes);
             assert_eq!(fs.take(), Vec::new());
@@ -387,8 +390,9 @@ fn source_integrates_with_run_once() -> TestResult {
 #[test]
 fn map_offered_models_maps_only_available_models() -> TestResult {
     let list = parse_qiniu_model_list(FIXTURE)?;
-    let ch = ChannelId(QINIU_CHANNEL_ID.to_owned());
-    let off = |p: &str, m: &str| OfficialModel::new(PlatformId(p.into()), ModelId(m.into()));
+    let ch = ChannelId::new(QINIU_CHANNEL_ID.to_owned());
+    let off =
+        |p: &str, m: &str| OfficialModel::new(PlatformId::new(p.into()), ModelId::new(m.into()));
     let (mm, qm, qv) = (
         off("minimax", "MiniMax-M1"),
         off("qwen", "qwen-max-2025-01-25"),
@@ -469,7 +473,7 @@ fn parse_retains_max_output_tokens_including_zero() -> TestResult {
 #[test]
 fn classify_output_limits_splits_known_missing_and_unmapped() -> TestResult {
     let list = parse_qiniu_model_list(&fixture_with_two_zeros())?;
-    let ch = ChannelId(QINIU_CHANNEL_ID.to_owned());
+    let ch = ChannelId::new(QINIU_CHANNEL_ID.to_owned());
     let mm = official("minimax", "MiniMax-M1");
     let qm = official("qwen", "qwen-max-2025-01-25");
     let qp = official("qwen", "qwen-plus");
@@ -557,7 +561,7 @@ fn live_qiniu_model_list_maps_and_classifies() -> TestResult {
     let list = parse_qiniu_model_list(&body)?;
     assert!(!list.is_empty());
 
-    let ch = ChannelId(QINIU_CHANNEL_ID.to_owned());
+    let ch = ChannelId::new(QINIU_CHANNEL_ID.to_owned());
     let mm = official("minimax", "MiniMax-M1");
     let qm = official("qwen", "qwen-max-2025-01-25");
     let qv = official("qwen", "qwen3-vl-30b");

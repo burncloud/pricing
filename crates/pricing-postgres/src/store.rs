@@ -461,10 +461,11 @@ impl PostgresPriceVersions {
         scope: &DiscountScope,
         at: UnixMillis,
     ) -> Result<DiscountVersion, PriceVersionError<StoreError>> {
-        let (kind, model) = scope_parts(scope);
-        match scope {
-            DiscountScope::Channel => query_keys(&[&channel.0])?,
-            DiscountScope::Model(name) => query_keys(&[&channel.0, &name.0])?,
+        let (kind, model) = scope_parts(scope).map_err(PriceVersionError::Storage)?;
+        if let DiscountScope::Model(name) = scope {
+            query_keys(&[&channel.0, &name.0])?;
+        } else {
+            query_keys(&[&channel.0])?;
         }
         let row = sqlx::query(SELECT_DISCOUNT)
             .bind(channel.0.as_str())
@@ -681,11 +682,8 @@ impl PostgresPriceVersions {
             Err(PriceVersionError::Rejected(PriceVersionRejection::NoEffectiveVersion)) => {}
             Err(error) => return Err(error),
         }
-        let ratio = DiscountRatio {
-            numerator: 1,
-            denominator: 1,
-        };
-        let id = DiscountVersionId(NO_DISCOUNT_VERSION_ID.to_owned());
+        let ratio = DiscountRatio::new(1, 1);
+        let id = DiscountVersionId::new(NO_DISCOUNT_VERSION_ID.to_owned());
         Ok((ratio, id))
     }
 
@@ -724,16 +722,12 @@ impl PostgresPriceVersions {
             .map_err(ProposeError::Store)?;
         let selling = selling_prices(official.prices, resolved, discount_ratio)?;
         let cost = cost_prices(official.prices, discount_ratio)?;
-        let candidate = SellingPriceVersion {
-            id: candidate_id,
-            channel: channel.clone(),
-            model: model.clone(),
-            cost,
-            selling,
-            effective_at: at,
-            official: official.id,
-            discount: discount_id,
-        };
+        let candidate = SellingPriceVersion::new(
+            (candidate_id, channel.clone(), model.clone()),
+            (cost, selling),
+            at,
+            (official.id, discount_id),
+        );
         self.insert_candidate(candidate.clone())
             .await
             .map_err(ProposeError::Store)?;
@@ -1110,21 +1104,25 @@ fn clock(at: UnixMillis) -> Result<i64, StoreError> {
     i64::try_from(at.0).map_err(|_| StoreError::ClockOutOfRange)
 }
 
-fn currency_code(currency: Currency) -> &'static str {
+fn currency_code(currency: Currency) -> Result<&'static str, StoreError> {
     match currency {
-        Currency::Usd => "USD",
-        Currency::Cny => "CNY",
+        Currency::Usd => Ok("USD"),
+        Currency::Cny => Ok("CNY"),
+        other => Err(StoreError::UnsupportedCurrency(other)),
     }
 }
 
 fn bind_prices(prices: TokenPrices) -> Result<BoundPrices, StoreError> {
+    let code = currency_code(prices.input.currency)?;
+    currency_code(prices.cached_input.currency)?;
+    currency_code(prices.output.currency)?;
     if prices.input.currency != prices.cached_input.currency
         || prices.cached_input.currency != prices.output.currency
     {
         return Err(StoreError::MixedCurrency);
     }
     Ok(BoundPrices {
-        code: currency_code(prices.input.currency),
+        code,
         input: fit_i64(prices.input.minor_units)?,
         cached: fit_i64(prices.cached_input.minor_units)?,
         output: fit_i64(prices.output.minor_units)?,
@@ -1193,52 +1191,40 @@ fn read_prices(row: &sqlx::postgres::PgRow) -> Result<TokenPrices, StoreError> {
     if currencies[0] != currencies[1] || currencies[1] != currencies[2] {
         return Err(StoreError::Corrupt);
     }
-    Ok(TokenPrices {
-        input: Money {
-            currency: currencies[0],
-            minor_units: read_units(minors[0])?,
-        },
-        cached_input: Money {
-            currency: currencies[1],
-            minor_units: read_units(minors[1])?,
-        },
-        output: Money {
-            currency: currencies[2],
-            minor_units: read_units(minors[2])?,
-        },
-    })
+    Ok(TokenPrices::new(
+        Money::new(currencies[0], read_units(minors[0])?),
+        Money::new(currencies[1], read_units(minors[1])?),
+        Money::new(currencies[2], read_units(minors[2])?),
+    ))
 }
 
 fn read_cost(row: &sqlx::postgres::PgRow) -> Result<TokenPrices, StoreError> {
     let currency = read_currency(&text_cell(row, "cost_currency")?)?;
     let money = |name: &str| -> Result<Money, StoreError> {
-        Ok(Money {
-            currency,
-            minor_units: read_units(i64_cell(row, name)?)?,
-        })
+        Ok(Money::new(currency, read_units(i64_cell(row, name)?)?))
     };
-    Ok(TokenPrices {
-        input: money("cost_input_minor")?,
-        cached_input: money("cost_cached_input_minor")?,
-        output: money("cost_output_minor")?,
-    })
+    Ok(TokenPrices::new(
+        money("cost_input_minor")?,
+        money("cost_cached_input_minor")?,
+        money("cost_output_minor")?,
+    ))
 }
 
 fn read_clock(value: i64) -> Result<UnixMillis, StoreError> {
     u64::try_from(value)
-        .map(UnixMillis)
+        .map(UnixMillis::new)
         .map_err(|_| StoreError::Corrupt)
 }
 
 fn read_official(row: &sqlx::postgres::PgRow) -> Result<OfficialPriceVersion, StoreError> {
-    Ok(OfficialPriceVersion {
-        id: OfficialPriceVersionId(text_required(row, "id")?),
-        platform: PlatformId(text_required(row, "platform")?),
-        model: ModelId(text_required(row, "model")?),
-        prices: read_prices(row)?,
-        effective_at: read_clock(i64_cell(row, "effective_at")?)?,
-        origin: VersionOrigin(text_required(row, "origin")?),
-    })
+    Ok(OfficialPriceVersion::new(
+        OfficialPriceVersionId::new(text_required(row, "id")?),
+        PlatformId::new(text_required(row, "platform")?),
+        ModelId::new(text_required(row, "model")?),
+        read_prices(row)?,
+        read_clock(i64_cell(row, "effective_at")?)?,
+        VersionOrigin::new(text_required(row, "origin")?),
+    ))
 }
 
 struct BoundDiscount<'a> {
@@ -1256,10 +1242,11 @@ fn bind_ratio(ratio: DiscountRatio) -> Result<(i64, i64), StoreError> {
     Ok((fit_i64(ratio.numerator)?, fit_i64(ratio.denominator)?))
 }
 
-fn scope_parts(scope: &DiscountScope) -> (&'static str, &str) {
+fn scope_parts(scope: &DiscountScope) -> Result<(&'static str, &str), StoreError> {
     match scope {
-        DiscountScope::Channel => ("channel", ""),
-        DiscountScope::Model(model) => ("model", model.0.as_str()),
+        DiscountScope::Channel => Ok(("channel", "")),
+        DiscountScope::Model(model) => Ok(("model", model.0.as_str())),
+        other => Err(StoreError::UnsupportedScope(other.clone())),
     }
 }
 
@@ -1268,7 +1255,7 @@ fn prepare_discount(
 ) -> Result<BoundDiscount<'_>, PriceVersionError<StoreError>> {
     texts(&[&version.id.0, &version.channel.0, &version.origin.0])
         .map_err(PriceVersionError::Storage)?;
-    let (kind, model) = scope_parts(&version.scope);
+    let (kind, model) = scope_parts(&version.scope).map_err(PriceVersionError::Storage)?;
     if let DiscountScope::Model(name) = &version.scope {
         texts(&[&name.0]).map_err(PriceVersionError::Storage)?;
     }
@@ -1288,7 +1275,9 @@ fn prepare_discount(
 fn read_scope(kind: &str, model: &str) -> Result<DiscountScope, StoreError> {
     match (kind, model) {
         ("channel", "") => Ok(DiscountScope::Channel),
-        ("model", name) if !name.is_empty() => Ok(DiscountScope::Model(ModelId(name.to_owned()))),
+        ("model", name) if !name.is_empty() => {
+            Ok(DiscountScope::Model(ModelId::new(name.to_owned())))
+        }
         _ => Err(StoreError::Corrupt),
     }
 }
@@ -1297,23 +1286,23 @@ fn read_ratio(numerator: i64, denominator: i64) -> Result<DiscountRatio, StoreEr
     if denominator <= 0 || numerator < 0 {
         return Err(StoreError::Corrupt);
     }
-    Ok(DiscountRatio {
-        numerator: read_units(numerator)?,
-        denominator: read_units(denominator)?,
-    })
+    Ok(DiscountRatio::new(
+        read_units(numerator)?,
+        read_units(denominator)?,
+    ))
 }
 
 fn read_discount(row: &sqlx::postgres::PgRow) -> Result<DiscountVersion, StoreError> {
     let kind = text_cell(row, "scope_kind")?;
     let model = text_cell(row, "scope_model")?;
-    Ok(DiscountVersion {
-        id: DiscountVersionId(text_required(row, "id")?),
-        channel: ChannelId(text_required(row, "channel")?),
-        scope: read_scope(&kind, &model)?,
-        ratio: read_ratio(i64_cell(row, "numerator")?, i64_cell(row, "denominator")?)?,
-        effective_at: read_clock(i64_cell(row, "effective_at")?)?,
-        origin: VersionOrigin(text_required(row, "origin")?),
-    })
+    Ok(DiscountVersion::new(
+        DiscountVersionId::new(text_required(row, "id")?),
+        ChannelId::new(text_required(row, "channel")?),
+        read_scope(&kind, &model)?,
+        read_ratio(i64_cell(row, "numerator")?, i64_cell(row, "denominator")?)?,
+        read_clock(i64_cell(row, "effective_at")?)?,
+        VersionOrigin::new(text_required(row, "origin")?),
+    ))
 }
 
 fn prepare_selling(
@@ -1335,16 +1324,19 @@ fn prepare_selling(
 }
 
 fn read_selling(row: &sqlx::postgres::PgRow) -> Result<SellingPriceVersion, StoreError> {
-    Ok(SellingPriceVersion {
-        id: SellingPriceVersionId(text_required(row, "id")?),
-        channel: ChannelId(text_required(row, "channel")?),
-        model: ModelId(text_required(row, "model")?),
-        cost: read_cost(row)?,
-        selling: read_prices(row)?,
-        effective_at: read_clock(i64_cell(row, "effective_at")?)?,
-        official: OfficialPriceVersionId(text_required(row, "official")?),
-        discount: DiscountVersionId(text_required(row, "discount")?),
-    })
+    Ok(SellingPriceVersion::new(
+        (
+            SellingPriceVersionId::new(text_required(row, "id")?),
+            ChannelId::new(text_required(row, "channel")?),
+            ModelId::new(text_required(row, "model")?),
+        ),
+        (read_cost(row)?, read_prices(row)?),
+        read_clock(i64_cell(row, "effective_at")?)?,
+        (
+            OfficialPriceVersionId::new(text_required(row, "official")?),
+            DiscountVersionId::new(text_required(row, "discount")?),
+        ),
+    ))
 }
 
 fn prepare_coefficient(
@@ -1361,10 +1353,10 @@ fn prepare_coefficient(
 fn read_coefficient(row: &sqlx::postgres::PgRow) -> Result<SaleCoefficientVersion, StoreError> {
     Ok(SaleCoefficientVersion {
         id: text_required(row, "id")?,
-        channel: ChannelId(text_required(row, "channel")?),
+        channel: ChannelId::new(text_required(row, "channel")?),
         coefficient: read_ratio(i64_cell(row, "numerator")?, i64_cell(row, "denominator")?)?,
         effective_at: read_clock(i64_cell(row, "effective_at")?)?,
-        origin: VersionOrigin(text_required(row, "origin")?),
+        origin: VersionOrigin::new(text_required(row, "origin")?),
     })
 }
 
@@ -1380,8 +1372,8 @@ fn read_pending(row: &sqlx::postgres::PgRow) -> Result<PendingConfirmation, Stor
         .collect();
     Ok(PendingConfirmation {
         id: text_required(row, "id")?,
-        channel: ChannelId(text_required(row, "channel")?),
-        model: ModelId(text_required(row, "model")?),
+        channel: ChannelId::new(text_required(row, "channel")?),
+        model: ModelId::new(text_required(row, "model")?),
         candidate_at,
         created_at: read_clock(i64_cell(row, "created_at")?)?,
         reasons,
@@ -1689,8 +1681,8 @@ fn read_listing(row: &sqlx::postgres::PgRow) -> Result<ListingRecord, StoreError
     let max_output_tokens = NonZeroU64::new(raw_limit).ok_or(StoreError::Corrupt)?;
     Ok(ListingRecord {
         entry: CatalogEntry {
-            channel: ChannelId(text_required(row, "channel")?),
-            model: ModelId(text_required(row, "model")?),
+            channel: ChannelId::new(text_required(row, "channel")?),
+            model: ModelId::new(text_required(row, "model")?),
             action,
             max_output_tokens,
             at: read_clock(i64_cell(row, "acted_at")?)?,

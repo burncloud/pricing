@@ -33,10 +33,7 @@ use pricing_qiniu::{
 /// 渠道级抓取失败入待确认队列时使用的模型占位符。
 pub const CHANNEL_FETCH_MODEL: &str = "*";
 
-const FULL: DiscountRatio = DiscountRatio {
-    numerator: 1,
-    denominator: 1,
-};
+const FULL: DiscountRatio = DiscountRatio::new(1, 1);
 const FETCH_ERR: &str = "upstream fetch failed";
 const PARSE_ERR: &str = "invalid upstream payload";
 const STORE_ERR: &str = "store write failed";
@@ -192,7 +189,7 @@ where
                 .fail(OPENAI_SOURCE_ID, &rec.id, at, src_err(true))
                 .await;
         }
-        let origin = VersionOrigin("pricing-onboard:openai".to_owned());
+        let origin = VersionOrigin::new("pricing-onboard:openai".to_owned());
         let sink = OfficialPriceSink::new(self.prices.clone(), origin)
             .map_err(|_| OnboardError::Config)?;
         for (key, val) in &off_map {
@@ -207,7 +204,7 @@ where
                 .fail(QINIU_MODEL_LIST_SOURCE_ID, &rec.id, at, reason)
                 .await;
         }
-        let plat = PlatformId(OPENAI_PLATFORM_ID.to_owned());
+        let plat = PlatformId::new(OPENAI_PLATFORM_ID.to_owned());
         let known = off_map
             .keys()
             .map(|k| OfficialModel::new(plat.clone(), k.to_model_id()));
@@ -241,7 +238,7 @@ where
             if entry.service_status != QiniuServiceStatus::Available {
                 continue;
             }
-            let mid = ModelId(entry.id.as_str().to_owned());
+            let mid = ModelId::new(entry.id.as_str().to_owned());
             offered.push(mid.clone());
             let MappingOutcome::Mapped { official: tgt, .. } = table.map(ch, &entry.id) else {
                 let id = key_id("map", &ch.0, entry.id.as_str(), None);
@@ -274,7 +271,7 @@ where
             return Ok(OnboardOutcome::Failed);
         }
         let id = key_id("fetch", &ch.0, CHANNEL_FETCH_MODEL, None);
-        let model = ModelId(CHANNEL_FETCH_MODEL.to_owned());
+        let model = ModelId::new(CHANNEL_FETCH_MODEL.to_owned());
         let st = (FetchStatus::Failed, MappingStatus::Mapped);
         let _ = self.review(id, ch, model, at, st).await?;
         Ok(OnboardOutcome::Failed)
@@ -284,7 +281,7 @@ where
         &self,
         ch: &ChannelId,
     ) -> Result<bool, OnboardError<C::Error>> {
-        let model = ModelId(CHANNEL_FETCH_MODEL.to_owned());
+        let model = ModelId::new(CHANNEL_FETCH_MODEL.to_owned());
         let prefix = legacy_channel_fetch_prefix(&ch.0);
         self.prices
             .has_pending_without_candidate_numeric_suffix(
@@ -311,22 +308,19 @@ where
         match self.prices.selling_at(ch, &tgt.model, at).await {
             Ok(live) if live.official == off.id => return Ok((0, 0)),
             Ok(_) | Err(Pve::Rejected(Pvr::NoEffectiveVersion)) => {}
-            Err(err @ (Pve::Rejected(Pvr::DuplicateEffectiveAt) | Pve::Storage(_))) => {
-                return Err(OnboardError::Price(err));
-            }
+            Err(err) => return Err(OnboardError::Price(err)),
         }
         let cand_at = match self.prices.candidate_at(ch, &tgt.model, at).await {
             Ok(cand) if cand.official == off.id => cand.effective_at,
             Ok(_) | Err(Pve::Rejected(Pvr::NoEffectiveVersion)) => {
-                let cid = SellingPriceVersionId(key_id("cand", &ch.0, &tgt.model.0, Some(at.0)));
+                let cid =
+                    SellingPriceVersionId::new(key_id("cand", &ch.0, &tgt.model.0, Some(at.0)));
                 self.prices
                     .propose_selling(ch, &tgt.platform, &tgt.model, FULL, at, cid)
                     .await?;
                 at
             }
-            Err(err @ (Pve::Rejected(Pvr::DuplicateEffectiveAt) | Pve::Storage(_))) => {
-                return Err(OnboardError::Price(err));
-            }
+            Err(err) => return Err(OnboardError::Price(err)),
         };
         let id = key_id("price", &ch.0, &tgt.model.0, Some(cand_at.0));
         let st = (FetchStatus::Succeeded, MappingStatus::Mapped);
@@ -518,17 +512,17 @@ mod tests {
     struct TestClk(AtomicU64);
     impl Clock for TestClk {
         fn now(&self) -> UnixMillis {
-            UnixMillis(self.0.load(Ordering::Relaxed))
+            UnixMillis::new(self.0.load(Ordering::Relaxed))
         }
     }
 
     fn reg(id: &str, key_ref: &str, at: u64) -> ChannelRegistration {
         ChannelRegistration {
-            id: ChannelId(id.to_owned()),
+            id: ChannelId::new(id.to_owned()),
             kind: ChannelKind::Qiniu,
             account: Account("acct-1".to_owned()),
             key_ref: KeyRef(key_ref.to_owned()),
-            updated_at: UnixMillis(at),
+            updated_at: UnixMillis::new(at),
         }
     }
 
@@ -628,7 +622,10 @@ mod tests {
             let parse_r = FailureReason::Source(SourceError::Parse(PARSE_ERR.to_owned()));
             assert_eq!(got.len(), 1);
             assert_eq!(got[0].source.as_str(), QINIU_MODEL_LIST_SOURCE_ID);
-            assert_eq!((got[0].at, &got[0].reason), (UnixMillis(100), &fetch_r));
+            assert_eq!(
+                (got[0].at, &got[0].reason),
+                (UnixMillis::new(100), &fetch_r)
+            );
             let dbg = format!("{got:?}");
             assert!(!dbg.contains("raw-auth-detail") && !dbg.contains("vault/qiniu-1"));
 
@@ -717,7 +714,7 @@ mod tests {
             assert_eq!(pend[0].channel, ch1.id);
             assert_eq!(pend[0].model.0, CHANNEL_FETCH_MODEL);
             assert_eq!(pend[0].candidate_at, None);
-            assert_eq!(pend[0].created_at, UnixMillis(100));
+            assert_eq!(pend[0].created_at, UnixMillis::new(100));
             assert_eq!(pend[0].reasons, vec!["fetch_failed"]);
             let kept = pend[0].id.clone();
             assert_eq!(kept, "onboard:fetch:10:ch-qiniu-1:*");
@@ -733,7 +730,7 @@ mod tests {
                 let rows = prices.pending_confirmations().await.unwrap();
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].id, kept);
-                assert_eq!(rows[0].created_at, UnixMillis(100));
+                assert_eq!(rows[0].created_at, UnixMillis::new(100));
             }
 
             let ch2 = reg("ch-qiniu-2", "vault/qiniu-2", 3_000);
@@ -753,7 +750,7 @@ mod tests {
             assert_eq!(rows[0].id, kept);
             assert_eq!(rows[1].id, "onboard:fetch:10:ch-qiniu-2:*");
             assert_eq!(rows[1].channel, ch2.id);
-            assert_eq!(rows[1].created_at, UnixMillis(3_000));
+            assert_eq!(rows[1].created_at, UnixMillis::new(3_000));
             assert_eq!(count(&pool, "official_price_versions").await, 0);
             assert_eq!(count(&pool, "selling_price_versions").await, 0);
             assert_eq!(failures.take().len(), 7);
@@ -792,11 +789,11 @@ mod tests {
             let alerts = WriteAlertSink::new(Vec::<u8>::new());
             let ob = Onboarder::new(&registry, &prices, &models, &cat, &net, &failures, &alerts);
             let ch1 = reg("ch-qiniu-1", "vault/qiniu-1", 1_000);
-            let plat = PlatformId(OPENAI_PLATFORM_ID.to_owned());
+            let plat = PlatformId::new(OPENAI_PLATFORM_ID.to_owned());
             let rule = MappingRule::new(
                 ch1.id.clone(),
                 ChannelModelName::new("openai/gpt-5-nano").unwrap(),
-                OfficialModel::new(plat.clone(), ModelId("gpt-5-nano".to_owned())),
+                OfficialModel::new(plat.clone(), ModelId::new("gpt-5-nano".to_owned())),
             );
             let rules = MappingRules::new([rule]).unwrap();
             let clk = TestClk(AtomicU64::new(1_000));
@@ -805,20 +802,20 @@ mod tests {
             assert_eq!(first, done(3, 1, 1));
             assert_eq!(registry.get(&ch1.id).await.unwrap(), ch1);
             assert_eq!(models.0.lock().unwrap().0["ch-qiniu-1"].len(), 5);
-            let gpt5 = ModelId("gpt-5".to_owned());
+            let gpt5 = ModelId::new("gpt-5".to_owned());
             let sv = prices
-                .selling_at(&ch1.id, &gpt5, UnixMillis(1_000))
+                .selling_at(&ch1.id, &gpt5, UnixMillis::new(1_000))
                 .await
                 .unwrap();
             let ov = prices
-                .official_at(&plat, &gpt5, UnixMillis(1_000))
+                .official_at(&plat, &gpt5, UnixMillis::new(1_000))
                 .await
                 .unwrap();
             assert_eq!((sv.selling, sv.cost), (ov.prices, ov.prices));
             assert_eq!(sv.discount.0.as_str(), NO_DISCOUNT_VERSION_ID);
-            let nano = ModelId("gpt-5-nano".to_owned());
+            let nano = ModelId::new("gpt-5-nano".to_owned());
             assert!(prices
-                .selling_at(&ch1.id, &nano, UnixMillis(1_000))
+                .selling_at(&ch1.id, &nano, UnixMillis::new(1_000))
                 .await
                 .is_ok());
             assert_eq!(cat.0.lock().unwrap().len(), 1);
@@ -840,7 +837,7 @@ mod tests {
             net.0.lock().unwrap().1 = Ok(off_md("$10.00", "$20.00"));
             assert_eq!(ob.trigger(&ch1, &rules, &clk).await.unwrap(), done(0, 1, 0));
             let kept = prices
-                .selling_at(&ch1.id, &gpt5, UnixMillis(3_000))
+                .selling_at(&ch1.id, &gpt5, UnixMillis::new(3_000))
                 .await
                 .unwrap();
             assert_eq!(kept.selling, ov.prices);
@@ -881,8 +878,8 @@ mod tests {
     }
 
     async fn has_legacy_fetch(prices: &PostgresPriceVersions, channel: &str) -> bool {
-        let ch = ChannelId(channel.to_owned());
-        let model = ModelId(CHANNEL_FETCH_MODEL.to_owned());
+        let ch = ChannelId::new(channel.to_owned());
+        let model = ModelId::new(CHANNEL_FETCH_MODEL.to_owned());
         let prefix = super::legacy_channel_fetch_prefix(channel);
         prices
             .has_pending_without_candidate_numeric_suffix(
@@ -1036,7 +1033,7 @@ mod tests {
         assert_eq!(row.channel.0, channel);
         assert_eq!(row.model.0, CHANNEL_FETCH_MODEL);
         assert_eq!(row.candidate_at, None);
-        assert_eq!(row.created_at, UnixMillis(at));
+        assert_eq!(row.created_at, UnixMillis::new(at));
         assert_eq!(row.reasons, vec!["fetch_failed"]);
     }
 

@@ -22,15 +22,15 @@ use crate::{
 };
 
 const fn millis(value: u64) -> UnixMillis {
-    UnixMillis(value)
+    UnixMillis::new(value)
 }
 
 fn channel_id(name: &str) -> ChannelId {
-    ChannelId(name.into())
+    ChannelId::new(name.into())
 }
 
 fn mid(name: &str) -> ModelId {
-    ModelId(name.into())
+    ModelId::new(name.into())
 }
 
 fn block(future: impl Future<Output = ()>) {
@@ -57,6 +57,7 @@ fn code(error: &PriceVersionError<StoreError>) -> &'static str {
         PriceVersionError::Storage(StoreError::Database(_)) => "database",
         PriceVersionError::Storage(StoreError::Migrate(_)) => "migrate",
         PriceVersionError::Storage(StoreError::ReservedId) => "reserved",
+        other => panic!("unexpected price error: {other:?}"),
     }
 }
 
@@ -87,17 +88,14 @@ pub(crate) async fn drive_rejections(
 }
 
 fn discount(id: &str, scope: DiscountScope, at: u64, numerator: u64) -> DiscountVersion {
-    DiscountVersion {
-        id: DiscountVersionId(id.into()),
-        channel: channel_id("qiniu"),
+    DiscountVersion::new(
+        DiscountVersionId::new(id.into()),
+        channel_id("qiniu"),
         scope,
-        ratio: DiscountRatio {
-            numerator,
-            denominator: 10,
-        },
-        effective_at: millis(at),
-        origin: VersionOrigin("page".into()),
-    }
+        DiscountRatio::new(numerator, 10),
+        millis(at),
+        VersionOrigin::new("page".into()),
+    )
 }
 
 async fn fresh() -> PostgresPriceVersions {
@@ -184,7 +182,7 @@ fn discount_scopes_do_not_fall_back_and_reject_bad_input() {
             "none",
         );
         let mut empty_id = discount("d", model, 1, 1);
-        empty_id.id = DiscountVersionId(String::new());
+        empty_id.id = DiscountVersionId::new(String::new());
         drive_rejections(
             &store,
             "discount_versions",
@@ -202,28 +200,24 @@ fn above_i64() -> u64 {
 }
 
 fn prices(currency: Currency, input: u64, cached: u64, output: u64) -> TokenPrices {
-    let money = |minor_units| Money {
-        currency,
-        minor_units,
-    };
-    TokenPrices {
-        input: money(input),
-        cached_input: money(cached),
-        output: money(output),
-    }
+    let money = |minor_units| Money::new(currency, minor_units);
+    TokenPrices::new(money(input), money(cached), money(output))
 }
 
 fn selling(id: &str, at: u64, prices: TokenPrices) -> SellingPriceVersion {
-    SellingPriceVersion {
-        id: SellingPriceVersionId(id.into()),
-        channel: channel_id("qiniu"),
-        model: mid("gpt-4o-mini"),
-        cost: prices,
-        selling: prices,
-        effective_at: millis(at),
-        official: OfficialPriceVersionId("missing-official".into()),
-        discount: DiscountVersionId("missing-discount".into()),
-    }
+    SellingPriceVersion::new(
+        (
+            SellingPriceVersionId::new(id.into()),
+            channel_id("qiniu"),
+            mid("gpt-4o-mini"),
+        ),
+        (prices, prices),
+        millis(at),
+        (
+            OfficialPriceVersionId::new("missing-official".into()),
+            DiscountVersionId::new("missing-discount".into()),
+        ),
+    )
 }
 
 #[test]
@@ -270,7 +264,7 @@ fn selling_rejections_do_not_write() {
     block(async {
         let store = fresh().await;
         let mut empty_id = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
-        empty_id.id = SellingPriceVersionId(String::new());
+        empty_id.id = SellingPriceVersionId::new(String::new());
         let mut empty_channel = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
         empty_channel.channel = channel_id("");
         let mut empty_model = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
@@ -282,9 +276,9 @@ fn selling_rejections_do_not_write() {
         let mut minor = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
         minor.selling.input.minor_units = above_i64();
         let mut empty_official = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
-        empty_official.official = OfficialPriceVersionId(String::new());
+        empty_official.official = OfficialPriceVersionId::new(String::new());
         let mut nul_discount = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
-        nul_discount.discount = DiscountVersionId("d\0".into());
+        nul_discount.discount = DiscountVersionId::new("d\0".into());
         drive_rejections(
             &store,
             "selling_price_versions",
@@ -344,14 +338,14 @@ fn selling_rejections_do_not_write() {
 }
 
 fn official(id: &str, at: u64, prices: TokenPrices) -> OfficialPriceVersion {
-    OfficialPriceVersion {
-        id: OfficialPriceVersionId(id.into()),
-        platform: PlatformId("openai".into()),
-        model: mid("gpt-4o-mini"),
+    OfficialPriceVersion::new(
+        OfficialPriceVersionId::new(id.into()),
+        PlatformId::new("openai".into()),
+        mid("gpt-4o-mini"),
         prices,
-        effective_at: millis(at),
-        origin: VersionOrigin("page".into()),
-    }
+        millis(at),
+        VersionOrigin::new("page".into()),
+    )
 }
 
 async fn scalar(pool: &sqlx::PgPool, sql: &str) -> String {
@@ -497,13 +491,13 @@ fn official_query_time_and_empty_keys() {
         );
         expect_code(
             store
-                .official_at(&PlatformId(String::new()), &model, millis(200))
+                .official_at(&PlatformId::new(String::new()), &model, millis(200))
                 .await,
             "empty",
         );
         expect_code(
             store
-                .official_at(&PlatformId(String::new()), &mid("m\0"), millis(200))
+                .official_at(&PlatformId::new(String::new()), &mid("m\0"), millis(200))
                 .await,
             "none",
         );
@@ -529,7 +523,7 @@ fn official_rejections_and_blank_text_are_corrupt() {
         store.insert_official(row).await.expect("insert");
         expect_code(
             store
-                .official_at(&PlatformId("OpenAI".into()), &model, millis(100))
+                .official_at(&PlatformId::new("OpenAI".into()), &model, millis(100))
                 .await,
             "none",
         );
@@ -540,7 +534,7 @@ fn official_rejections_and_blank_text_are_corrupt() {
             "none",
         );
         let mut empty_id = official("o", 1, prices(Currency::Usd, 1, 0, 1));
-        empty_id.id = OfficialPriceVersionId(String::new());
+        empty_id.id = OfficialPriceVersionId::new(String::new());
         let mut clock = official("o", 1, prices(Currency::Usd, 1, 0, 1));
         clock.effective_at = millis(u64::MAX);
         drive_rejections(
@@ -616,7 +610,7 @@ fn official_constraint_names_and_one_concurrent_winner() {
         let row = official("o-100", 100, prices(Currency::Usd, 1, 2, 3));
         store.insert_official(row.clone()).await.expect("insert");
         let mut same_time = row.clone();
-        same_time.id = OfficialPriceVersionId("o-other".into());
+        same_time.id = OfficialPriceVersionId::new("o-other".into());
         expect_code(store.insert_official(same_time).await, "duplicate");
         let mut same_id = row.clone();
         same_id.effective_at = millis(180);
@@ -642,7 +636,7 @@ fn official_constraint_names_and_one_concurrent_winner() {
         let race = fresh().await;
         let first = official("race-a", 100, prices(Currency::Usd, 1, 0, 2));
         let mut second = first.clone();
-        second.id = OfficialPriceVersionId("race-b".into());
+        second.id = OfficialPriceVersionId::new("race-b".into());
         let left = {
             let store = race.clone();
             let row = first.clone();
@@ -838,7 +832,7 @@ fn duplicate_keys_keep_each_original_row() {
         let row = official("o-100", 100, prices(Currency::Usd, 1, 2, 3));
         store.insert_official(row.clone()).await.expect("official");
         let mut same_time = row.clone();
-        same_time.id = OfficialPriceVersionId("o-other".into());
+        same_time.id = OfficialPriceVersionId::new("o-other".into());
         expect_code(store.insert_official(same_time).await, "duplicate");
         let mut same_id = row.clone();
         same_id.effective_at = millis(180);
@@ -857,7 +851,7 @@ fn duplicate_keys_keep_each_original_row() {
             .await
             .expect("discount");
         let mut discount_time = discount_row.clone();
-        discount_time.id = DiscountVersionId("d-other".into());
+        discount_time.id = DiscountVersionId::new("d-other".into());
         expect_code(store.insert_discount(discount_time).await, "duplicate");
         let mut discount_id = discount_row.clone();
         discount_id.effective_at = millis(180);
@@ -872,7 +866,7 @@ fn duplicate_keys_keep_each_original_row() {
         let sold = selling("s-100", 100, prices(Currency::Usd, 1, 0, 2));
         store.insert_selling(sold.clone()).await.expect("selling");
         let mut sold_time = sold.clone();
-        sold_time.id = SellingPriceVersionId("s-other".into());
+        sold_time.id = SellingPriceVersionId::new("s-other".into());
         expect_code(store.insert_selling(sold_time).await, "duplicate");
         let mut sold_id = sold.clone();
         sold_id.effective_at = millis(180);
@@ -935,7 +929,7 @@ fn nul_mixed_currency_and_single_nul_key() {
         let row = official("o-100", 100, prices(Currency::Usd, 1, 2, 3));
         store.insert_official(row.clone()).await.expect("official");
         let mut nul_id = official("o", 1, prices(Currency::Usd, 1, 0, 1));
-        nul_id.id = OfficialPriceVersionId("a\0".into());
+        nul_id.id = OfficialPriceVersionId::new("a\0".into());
         let mut mixed = official("o", 1, prices(Currency::Usd, 1, 0, 1));
         mixed.prices.output.currency = Currency::Cny;
         let mut nul_channel = discount("d", DiscountScope::Channel, 1, 1);
@@ -966,7 +960,7 @@ fn nul_mixed_currency_and_single_nul_key() {
         .await;
         expect_code(
             store
-                .official_at(&PlatformId("open\0ai".into()), &row.model, millis(100))
+                .official_at(&PlatformId::new("open\0ai".into()), &row.model, millis(100))
                 .await,
             "none",
         );
@@ -1073,7 +1067,7 @@ fn discount_rejections_cover_bounds_and_zero_denominator() {
         let mut empty_channel = discount("d", DiscountScope::Channel, 1, 1);
         empty_channel.channel = channel_id("");
         let mut empty_origin = discount("d", DiscountScope::Channel, 1, 1);
-        empty_origin.origin = VersionOrigin(String::new());
+        empty_origin.origin = VersionOrigin::new(String::new());
         let mut clock = discount("d", DiscountScope::Channel, 1, 1);
         clock.effective_at = millis(u64::MAX);
         let mut minor = discount("d", DiscountScope::Channel, 1, 1);
@@ -1119,19 +1113,19 @@ fn official_and_discount_text_fields_reject_nul() {
     block(async {
         let store = fresh().await;
         let mut official_id = official("o", 1, prices(Currency::Usd, 1, 0, 1));
-        official_id.id = OfficialPriceVersionId("i\0".into());
+        official_id.id = OfficialPriceVersionId::new("i\0".into());
         let mut official_platform = official("o", 1, prices(Currency::Usd, 1, 0, 1));
-        official_platform.platform = PlatformId("p\0".into());
+        official_platform.platform = PlatformId::new("p\0".into());
         let mut official_model = official("o", 1, prices(Currency::Usd, 1, 0, 1));
         official_model.model = mid("m\0");
         let mut official_origin = official("o", 1, prices(Currency::Usd, 1, 0, 1));
-        official_origin.origin = VersionOrigin("o\0".into());
+        official_origin.origin = VersionOrigin::new("o\0".into());
         let mut discount_id = discount("d", DiscountScope::Channel, 1, 1);
-        discount_id.id = DiscountVersionId("d\0".into());
+        discount_id.id = DiscountVersionId::new("d\0".into());
         let mut discount_channel = discount("d", DiscountScope::Channel, 1, 1);
         discount_channel.channel = channel_id("c\0");
         let mut discount_origin = discount("d", DiscountScope::Channel, 1, 1);
-        discount_origin.origin = VersionOrigin("o\0".into());
+        discount_origin.origin = VersionOrigin::new("o\0".into());
         let mut discount_model = discount("d", DiscountScope::Channel, 1, 1);
         discount_model.scope = DiscountScope::Model(mid("m\0"));
         drive_rejections(
@@ -1200,15 +1194,15 @@ fn selling_text_fields_reject_nul() {
     block(async {
         let store = fresh().await;
         let mut selling_id = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
-        selling_id.id = SellingPriceVersionId("s\0".into());
+        selling_id.id = SellingPriceVersionId::new("s\0".into());
         let mut selling_channel = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
         selling_channel.channel = channel_id("c\0");
         let mut selling_model = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
         selling_model.model = mid("m\0");
         let mut selling_official = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
-        selling_official.official = OfficialPriceVersionId("o\0".into());
+        selling_official.official = OfficialPriceVersionId::new("o\0".into());
         let mut selling_discount = selling("s", 1, prices(Currency::Usd, 1, 0, 1));
-        selling_discount.discount = DiscountVersionId("d\0".into());
+        selling_discount.discount = DiscountVersionId::new("d\0".into());
         drive_rejections(
             &store,
             "selling_price_versions",
@@ -1531,10 +1525,7 @@ fn discount_ratio_allows_zero_numerator_and_rejects_corrupt_zero_denominator() -
 }
 
 const fn ratio(numerator: u64, denominator: u64) -> DiscountRatio {
-    DiscountRatio {
-        numerator,
-        denominator,
-    }
+    DiscountRatio::new(numerator, denominator)
 }
 
 async fn propose_at(
@@ -1546,10 +1537,10 @@ async fn propose_at(
 ) -> Result<SellingPriceVersion, ProposeError> {
     let (c, p, m) = (
         channel_id(ch),
-        PlatformId("openai".into()),
+        PlatformId::new("openai".into()),
         mid("gpt-4o-mini"),
     );
-    let cid = SellingPriceVersionId(id.into());
+    let cid = SellingPriceVersionId::new(id.into());
     store
         .propose_selling(&c, &p, &m, coefficient, millis(at), cid)
         .await
@@ -1557,8 +1548,8 @@ async fn propose_at(
 
 fn want_cand(id: &str, at: u64, p: TokenPrices, off: &str, disc: &str) -> SellingPriceVersion {
     let mut row = selling(id, at, p);
-    row.official = OfficialPriceVersionId(off.into());
-    row.discount = DiscountVersionId(disc.into());
+    row.official = OfficialPriceVersionId::new(off.into());
+    row.discount = DiscountVersionId::new(disc.into());
     row
 }
 
@@ -1582,7 +1573,7 @@ fn candidate_storage_is_isolated_from_selling_and_rejects_mutation() -> TestResu
         let trait_res = PriceVersions::selling_at(&store, &ch, &m, millis(100)).await;
         assert_err_code(trait_res, "none");
         let mut dup_at = early.clone();
-        dup_at.id = SellingPriceVersionId("c-other".into());
+        dup_at.id = SellingPriceVersionId::new("c-other".into());
         assert_err_code(store.insert_candidate(dup_at).await, "duplicate");
         let mut dup_id = early.clone();
         dup_id.effective_at = millis(180);
@@ -1735,7 +1726,7 @@ fn coeff(id: &str, ch: &str, coefficient: DiscountRatio, at: u64) -> SaleCoeffic
         channel_id(ch),
         coefficient,
         millis(at),
-        VersionOrigin("config".into()),
+        VersionOrigin::new("config".into()),
     )
 }
 
@@ -1787,7 +1778,7 @@ fn sale_coefficient_timeline_rejections_and_immutability() -> TestResult {
         assert_eq!(coeff_row(&store, &other, 300).await?, k_other);
         assert_eq!(coeff_row(&store, &ch, 300).await?, k300);
         let mut no_origin = coeff("k-no-org", "qiniu", ratio(1, 1), 500);
-        no_origin.origin = VersionOrigin(String::new());
+        no_origin.origin = VersionOrigin::new(String::new());
         let before = count(store.pool(), tbl).await;
         for (expected, bad) in [
             ("duplicate", coeff("k-dup-at", "qiniu", ratio(9, 10), 100)),
@@ -2007,7 +1998,7 @@ fn discount_model_name_error_takes_precedence_over_reserved_id() -> TestResult {
 #[test]
 fn decode_candidate_discount_tells_marker_from_real_ids() -> TestResult {
     assert_eq!(NO_DISCOUNT_VERSION_ID, "pricing:no-discount");
-    let ver = |s: &str| CandidateDiscount::Version(DiscountVersionId(s.into()));
+    let ver = |s: &str| CandidateDiscount::Version(DiscountVersionId::new(s.into()));
     for (raw, want) in [
         ("pricing:no-discount", CandidateDiscount::NoDiscount),
         ("d-ch-100", ver("d-ch-100")),
@@ -2017,7 +2008,7 @@ fn decode_candidate_discount_tells_marker_from_real_ids() -> TestResult {
         ("pricing:no-discount ", ver("pricing:no-discount ")),
         ("", ver("")),
     ] {
-        let id = DiscountVersionId(raw.into());
+        let id = DiscountVersionId::new(raw.into());
         assert_eq!(decode_candidate_discount(&id), want);
     }
     run_pg(async {
@@ -2115,11 +2106,9 @@ async fn put_sell(
     at: u64,
     p: TokenPrices,
 ) -> Result<SellingPriceVersion, String> {
-    let row = SellingPriceVersion {
-        channel: channel_id(ch),
-        model: mid(model),
-        ..selling(id, at, p)
-    };
+    let mut row = selling(id, at, p);
+    row.channel = channel_id(ch);
+    row.model = mid(model);
     pv_ok(store.insert_selling(row.clone()).await)?;
     Ok(row)
 }
@@ -2239,7 +2228,7 @@ fn confirm_candidate_writes_a_blocked_price_from_the_confirmation_time() -> Test
         assert_eq!(selling_row(&store, ch, m, 249).await, old);
         assert_eq!(selling_row(&store, ch, m, 250).await, want);
         let other = propose_at(&store, "qiniu", ratio(1, 1), 210, "c-210").await?;
-        assert_eq!(other.id, SellingPriceVersionId("c-210".into()));
+        assert_eq!(other.id, SellingPriceVersionId::new("c-210".into()));
         let dup_at = store.confirm_candidate(ch, m, millis(210), u250).await;
         assert!(matches!(
             dup_at,
@@ -2266,7 +2255,7 @@ fn confirm_candidate_preserves_a_real_discount_id() -> TestResult {
         pv_ok(store.insert_discount(disc).await)?;
         pv_ok(store.insert_selling(selling("s-100", 100, p0)).await)?;
         let cand = propose_at(&store, "qiniu", ratio(1, 1), 200, "c-200").await?;
-        let disc_id = DiscountVersionId("d-100".into());
+        let disc_id = DiscountVersionId::new("d-100".into());
         assert_eq!(cand.discount, disc_id);
         let (ch, m, t) = (&cand.channel, &cand.model, ChangeThreshold::default());
         let (u200, u250) = (millis(200), millis(250));
@@ -2685,10 +2674,8 @@ fn review_candidate_is_idempotent_for_a_repeated_candidate_check() -> TestResult
         };
         assert_eq!(third.id, "q-3");
         assert_eq!(count(store.pool(), "pending_confirmations").await, 2);
-        let other_cand = SellingPriceVersion {
-            model: mid("gpt-4o"),
-            ..selling("c-other", 200, prices(Currency::Usd, 0, 3, 7))
-        };
+        let mut other_cand = selling("c-other", 200, prices(Currency::Usd, 0, 3, 7));
+        other_cand.model = mid("gpt-4o");
         pv_ok(store.insert_candidate(other_cand).await)?;
         let other_in = CandidateCheck::new(
             "q-4".into(),
@@ -2705,10 +2692,8 @@ fn review_candidate_is_idempotent_for_a_repeated_candidate_check() -> TestResult
         };
         assert_eq!(other.id, "q-4");
         assert_eq!(count(store.pool(), "pending_confirmations").await, 3);
-        let other_ch_cand = SellingPriceVersion {
-            channel: channel_id("other"),
-            ..selling("c-ch", 200, prices(Currency::Usd, 0, 3, 7))
-        };
+        let mut other_ch_cand = selling("c-ch", 200, prices(Currency::Usd, 0, 3, 7));
+        other_ch_cand.channel = channel_id("other");
         pv_ok(store.insert_candidate(other_ch_cand).await)?;
         let other_ch_in = CandidateCheck::new(
             "q-5".into(),
@@ -2853,14 +2838,7 @@ fn review_candidate_keeps_the_error_when_a_same_id_and_time_row_differs_in_price
 }
 
 fn usage(model: &str, input: u64, cached: u64, output: u64) -> ModelUsage {
-    ModelUsage {
-        model: mid(model),
-        tokens: TokenUsage {
-            input_tokens: input,
-            cached_input_tokens: cached,
-            output_tokens: output,
-        },
-    }
+    ModelUsage::new(mid(model), TokenUsage::new(input, cached, output))
 }
 
 fn snap(prices: TokenPrices) -> Result<SellingSnapshot, SnapshotError> {
@@ -2950,19 +2928,9 @@ fn snapshot_rejects_zero_and_non_usd_prices_and_cached_above_input() -> TestResu
 
     use crate::SnapshotError::{CachedAboveInput, NotUsd, ZeroPrice};
 
-    let usd = |minor_units| Money {
-        currency: Currency::Usd,
-        minor_units,
-    };
-    let cny = |minor_units| Money {
-        currency: Currency::Cny,
-        minor_units,
-    };
-    let tp = |input, cached_input, output| TokenPrices {
-        input,
-        cached_input,
-        output,
-    };
+    let usd = |minor_units| Money::new(Currency::Usd, minor_units);
+    let cny = |minor_units| Money::new(Currency::Cny, minor_units);
+    let tp = |input, cached_input, output| TokenPrices::new(input, cached_input, output);
     let z_in = snap(prices(Currency::Usd, 0, 5, 7));
     assert!(matches!(z_in, Err(ZeroPrice(Input))));
     let no_cache = snap(prices(Currency::Usd, 9, 0, 7))?;
@@ -3293,10 +3261,8 @@ async fn put_price(
     at: u64,
     prices: TokenPrices,
 ) -> Result<(), String> {
-    let row = SellingPriceVersion {
-        model: mid(model),
-        ..selling(id, at, prices)
-    };
+    let mut row = selling(id, at, prices);
+    row.model = mid(model);
     pv_ok(store.insert_selling(row).await)
 }
 
@@ -3384,10 +3350,8 @@ fn plan_lists_only_models_with_a_selling_price() -> TestResult {
     run_pg(async {
         let store = fresh_store().await?;
         put_price(&store, "gpt-a", "s-a", 100, std_prices()).await?;
-        let cand_b = SellingPriceVersion {
-            model: mid("gpt-b"),
-            ..selling("c-b", 100, std_prices())
-        };
+        let mut cand_b = selling("c-b", 100, std_prices());
+        cand_b.model = mid("gpt-b");
         pv_ok(store.insert_candidate(cand_b).await)?;
         let cands = [c4k("gpt-a"), c4k("gpt-b"), c4k("gpt-c")];
         let plan = qplan(&store, &["gpt-a", "gpt-b", "gpt-c"], &cands, 200).await?;
@@ -4613,11 +4577,9 @@ fn review_candidate_queues_a_blocked_candidate_when_another_row_is_live_at_its_t
 {
     run_pg(async {
         let (store, old, cand) = seed_price_drop().await?;
-        let manual = SellingPriceVersion {
-            id: SellingPriceVersionId("s-200".into()),
-            effective_at: millis(200),
-            ..old
-        };
+        let mut manual = old;
+        manual.id = SellingPriceVersionId::new("s-200".into());
+        manual.effective_at = millis(200);
         pv_ok(store.insert_selling(manual.clone()).await)?;
         let sink = WriteAlertSink::new(Vec::new());
         let input = check(
@@ -4733,7 +4695,7 @@ fn pending_row(
         id: id.into(),
         channel: channel_id(channel),
         model: mid(model),
-        candidate_at: candidate_at.map(UnixMillis),
+        candidate_at: candidate_at.map(UnixMillis::new),
         created_at: millis(created_at),
         reasons: reasons.iter().map(|reason| (*reason).to_owned()).collect(),
     }

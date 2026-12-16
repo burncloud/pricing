@@ -244,5 +244,5 @@ pub(crate) fn next_deadline(
     let step = interval.as_millis();
     let steps = now.0.saturating_sub(scheduled_at.0).div_ceil(step).max(1);
     let delta = steps.checked_mul(step)?;
-    scheduled_at.0.checked_add(delta).map(UnixMillis)
+    scheduled_at.0.checked_add(delta).map(UnixMillis::new)
 }

@@ -141,19 +141,16 @@ async fn discount(
     let scope = if terms.scope_model.is_empty() {
         DiscountScope::Channel
     } else {
-        DiscountScope::Model(ModelId(terms.scope_model.clone()))
+        DiscountScope::Model(ModelId::new(terms.scope_model.clone()))
     };
-    let version = DiscountVersion {
-        channel: ChannelId(doc.channel.clone()),
+    let version = DiscountVersion::new(
+        DiscountVersionId::new(format!("feed:{}", hex::encode(digest))),
+        ChannelId::new(doc.channel.clone()),
         scope,
-        id: DiscountVersionId(format!("feed:{}", hex::encode(digest))),
-        ratio: DiscountRatio {
-            numerator: terms.numerator,
-            denominator: terms.denominator,
-        },
-        effective_at: UnixMillis(u64::try_from(now).map_err(|_| Error::Conflict)?),
-        origin: VersionOrigin(format!("hmac-sha256:{}:{}", doc.source, doc.revision)),
-    };
+        DiscountRatio::new(terms.numerator, terms.denominator),
+        UnixMillis::new(u64::try_from(now).map_err(|_| Error::Conflict)?),
+        VersionOrigin::new(format!("hmac-sha256:{}:{}", doc.source, doc.revision)),
+    );
     PostgresPriceVersions::insert_discount_on(&mut *db, &version)
         .await
         .map_err(|_| Error::Database)?;
@@ -202,8 +199,8 @@ async fn catalog(
     if !expected.is_empty() {
         let versions = PostgresPriceVersions::selling_table_on(
             &mut *db,
-            &ChannelId(doc.channel.clone()),
-            UnixMillis(u64::try_from(now).map_err(|_| Error::Conflict)?),
+            &ChannelId::new(doc.channel.clone()),
+            UnixMillis::new(u64::try_from(now).map_err(|_| Error::Conflict)?),
         )
         .await
         .map_err(|_| Error::Price)?;
