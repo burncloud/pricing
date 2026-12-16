@@ -198,7 +198,7 @@ impl GuardInput {
 /// 1. [`BlockReason::FetchFailed`]（抓取失败时短路，仅返回该项）；
 /// 2. [`BlockReason::MappingFailed`]；
 /// 3. [`BlockReason::MissingPrice`]（缺少新价时不再检查零价与旧价对比）；
-/// 4. [`BlockReason::ZeroPrice`]（按 `Input`、`CachedInput`、`Output` 顺序）；
+/// 4. [`BlockReason::UnsupportedCurrency`]、[`BlockReason::ZeroPrice`]（按 `Input`、`CachedInput`、`Output` 顺序）；
 /// 5. 逐类与旧价对比（按 `Input`、`CachedInput`、`Output` 顺序，每类最多输出以下之一）：
 ///    [`BlockReason::CurrencyMismatch`]、[`BlockReason::ZeroPreviousPrice`]、
 ///    [`BlockReason::PriceChange`] 或 [`BlockReason::PriceChangeOverflow`]。
@@ -233,6 +233,10 @@ pub enum BlockReason {
         current: u64,
         threshold: ChangeThreshold,
     },
+    UnsupportedCurrency {
+        kind: PriceKind,
+        currency: Currency,
+    },
 }
 
 impl std::fmt::Display for BlockReason {
@@ -242,6 +246,7 @@ impl std::fmt::Display for BlockReason {
             Self::MappingFailed => return f.write_str("mapping_failed"),
             Self::MissingPrice => return f.write_str("missing_price"),
             Self::ZeroPrice { kind } => ("zero_price", kind),
+            Self::UnsupportedCurrency { kind, .. } => ("unsupported_currency", kind),
             Self::CurrencyMismatch { kind, .. } => ("currency_mismatch", kind),
             Self::ZeroPreviousPrice { kind, .. } => ("zero_previous_price", kind),
             Self::PriceChange { kind, .. } => ("price_change", kind),
@@ -252,7 +257,7 @@ impl std::fmt::Display for BlockReason {
 }
 
 impl BlockReason {
-    /// 返回稳定的文字编码，用于结构化日志与待确认队列：`fetch_failed`、`mapping_failed`、`missing_price`，以及带单价类别的 `zero_price:<类别>`、`currency_mismatch:<类别>`、`zero_previous_price:<类别>`、`price_change:<类别>`、`price_change_overflow:<类别>`；类别为 `input`、`cached_input`、`output`。
+    /// 返回稳定的文字编码，用于结构化日志与待确认队列：`fetch_failed`、`mapping_failed`、`missing_price`，以及带单价类别的 `zero_price:<类别>`、`unsupported_currency:<类别>`、`currency_mismatch:<类别>`、`zero_previous_price:<类别>`、`price_change:<类别>`、`price_change_overflow:<类别>`；类别为 `input`、`cached_input`、`output`。
     ///
     /// 编码不得含逗号（待确认队列用逗号拼接存储再还原）；`Display` 给出同样的文字且不分配。
     #[must_use]
@@ -309,7 +314,12 @@ pub fn evaluate(input: &GuardInput) -> Verdict {
     };
 
     for kind in PriceKind::ALL {
-        if kind.extract(current).minor_units == 0 && !is_missing_cached(kind, input.previous) {
+        let price = kind.extract(current);
+        match price.currency {
+            Currency::Usd | Currency::Cny => {}
+            currency => reasons.push(BlockReason::UnsupportedCurrency { kind, currency }),
+        }
+        if price.minor_units == 0 && !is_missing_cached(kind, input.previous) {
             reasons.push(BlockReason::ZeroPrice { kind });
         }
     }

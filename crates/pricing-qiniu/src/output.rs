@@ -101,7 +101,7 @@ impl OutputLimitBatch {
 /// 映射失败的未映射条目以 [`UnmappedEntry`] 原样保留在 `unmapped` 中（无法容纳已映射条目），供后续的 `T-0012-8` 使用；`unavailable` 模型不出现在任何列表中。
 #[must_use]
 pub fn classify_output_limits(table: &MappingTable, current: &QiniuModelList) -> OutputLimitBatch {
-    let channel = ChannelId(QINIU_CHANNEL_ID.to_owned());
+    let channel = ChannelId::new(QINIU_CHANNEL_ID.to_owned());
     let mut with_limit = Vec::new();
     let mut missing_max_output = Vec::new();
     let mut unmapped = Vec::new();

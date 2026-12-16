@@ -13,7 +13,7 @@ use std::future::Future;
 use billing::errors::{PriceVersionError, PriceVersionRejection};
 use billing::model::{OfficialPriceVersion, OfficialPriceVersionId, TokenPrices, VersionOrigin};
 use billing::ports::PriceVersions;
-use kernel::model::{ModelId, Money, PlatformId, UnixMillis};
+use kernel::model::{Currency, ModelId, Money, PlatformId, UnixMillis};
 use pricing_fetch::{FetchSource, SourceError, SourceId, VersionSink};
 
 mod parser;
@@ -72,7 +72,7 @@ impl OpenAiModelKey {
     /// 转换为 `kernel::model::ModelId`。
     #[must_use]
     pub fn to_model_id(&self) -> ModelId {
-        ModelId(self.0.clone())
+        ModelId::new(self.0.clone())
     }
 }
 impl fmt::Display for OpenAiModelKey {
@@ -89,6 +89,22 @@ pub enum LossyPriceError {
     UnsupportedCategories,
     #[error("同一模型各单价类别的币种不一致")]
     MixedCurrency,
+    /// 单价含未知币种。
+    #[error("不支持的单价币种")]
+    UnsupportedCurrency,
+}
+fn validate_currencies(prices: TokenPrices) -> Result<(), LossyPriceError> {
+    for price in [prices.input, prices.cached_input, prices.output] {
+        match price.currency {
+            Currency::Usd | Currency::Cny => {}
+            _ => return Err(LossyPriceError::UnsupportedCurrency),
+        }
+    }
+    let currency = prices.input.currency;
+    if prices.cached_input.currency != currency || prices.output.currency != currency {
+        return Err(LossyPriceError::MixedCurrency);
+    }
+    Ok(())
 }
 /// 单个上下文档位下的各类 token 单价（每百万 token，纳单位）。
 #[non_exhaustive]
@@ -150,6 +166,7 @@ impl OpenAiTokenPrices {
     /// # Errors
     ///
     /// 含长上下文或缓存写入单价返回 [`LossyPriceError::UnsupportedCategories`]；币种不一致返回 [`LossyPriceError::MixedCurrency`]。
+    /// 单价含未知币种返回 [`LossyPriceError::UnsupportedCurrency`]。
     pub fn to_token_prices(&self) -> Result<TokenPrices, LossyPriceError> {
         let s = self.standard;
         if self.long_context.is_some() || s.cache_write_30m.is_some() || s.cache_write_12h.is_some()
@@ -157,19 +174,11 @@ impl OpenAiTokenPrices {
             return Err(LossyPriceError::UnsupportedCategories);
         }
         let currency = s.input.currency;
-        let zero = Money {
-            currency,
-            minor_units: 0,
-        };
+        let zero = Money::new(currency, 0);
         let cached_input = s.cached_input.unwrap_or(zero);
-        if cached_input.currency != currency || s.output.currency != currency {
-            return Err(LossyPriceError::MixedCurrency);
-        }
-        Ok(TokenPrices {
-            input: s.input,
-            cached_input,
-            output: s.output,
-        })
+        let prices = TokenPrices::new(s.input, cached_input, s.output);
+        validate_currencies(prices)?;
+        Ok(prices)
     }
 }
 /// `OpenAI` 官网价抓取源，注入页面拉取函数并实现 [`FetchSource`]。
@@ -239,7 +248,7 @@ impl<S> OfficialPriceSink<S> {
         }
         Ok(Self {
             store,
-            platform: PlatformId(OPENAI_PLATFORM_ID.to_owned()),
+            platform: PlatformId::new(OPENAI_PLATFORM_ID.to_owned()),
             origin,
         })
     }
@@ -260,22 +269,21 @@ where
         key: &OpenAiModelKey,
         at: UnixMillis,
     ) -> impl Future<Output = Result<Option<OpenAiTokenPrices>, Self::Error>> + Send {
-        let model = key.to_model_id();
+        let key = key.clone();
         async move {
-            use PriceVersionError::{Rejected, Storage};
-            use PriceVersionRejection::{DuplicateEffectiveAt, NoEffectiveVersion};
+            let model = key.to_model_id();
             match self.store.official_at(&self.platform, &model, at).await {
                 Ok(v) => {
                     let p = v.prices;
+                    validate_currencies(p).map_err(|err| OfficialSinkError::Lossy(key, err))?;
                     let cached = (p.cached_input.minor_units > 0).then_some(p.cached_input);
                     let std_ctx = ContextTokenPrices::new(p.input, cached, p.output, None, None);
                     Ok(Some(OpenAiTokenPrices::new(std_ctx, None)))
                 }
-                Err(Rejected(NoEffectiveVersion)) => Ok(None),
-                Err(Rejected(DuplicateEffectiveAt)) => {
-                    Err(OfficialSinkError::Store(Rejected(DuplicateEffectiveAt)))
+                Err(PriceVersionError::Rejected(PriceVersionRejection::NoEffectiveVersion)) => {
+                    Ok(None)
                 }
-                Err(Storage(error)) => Err(OfficialSinkError::Store(Storage(error))),
+                Err(error) => Err(OfficialSinkError::Store(error)),
             }
         }
     }
@@ -292,14 +300,14 @@ where
                 Err(source) => return Err(OfficialSinkError::Lossy(key, source)),
             };
             let id = format!("{}:{}:{}", self.platform.0, key.as_str(), effective_at.0);
-            let version = OfficialPriceVersion {
-                id: OfficialPriceVersionId(id),
-                platform: self.platform.clone(),
-                model: key.to_model_id(),
+            let version = OfficialPriceVersion::new(
+                OfficialPriceVersionId::new(id),
+                self.platform.clone(),
+                key.to_model_id(),
                 prices,
                 effective_at,
-                origin: self.origin.clone(),
-            };
+                self.origin.clone(),
+            );
             let res = self.store.insert_official(version).await;
             res.map_err(OfficialSinkError::Store)
         }

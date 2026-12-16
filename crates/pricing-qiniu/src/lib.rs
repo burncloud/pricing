@@ -32,6 +32,6 @@ pub const QINIU_MODELS_URL: &str = "https://api.qnaigc.com/v1/models";
 /// 将当前清单中在售（`service_status = "available"`）的七牛云模型交给 `pricing-mapping` 做精确映射。
 #[must_use]
 pub fn map_offered_models(table: &MappingTable, current: &QiniuModelList) -> MappingBatch {
-    let channel = ChannelId(QINIU_CHANNEL_ID.to_owned());
+    let channel = ChannelId::new(QINIU_CHANNEL_ID.to_owned());
     table.map_all(&channel, &current.offered_ids())
 }

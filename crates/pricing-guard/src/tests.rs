@@ -13,26 +13,23 @@ struct Case {
 }
 
 const fn money(currency: Currency, minor_units: u64) -> Money {
-    Money {
-        currency,
-        minor_units,
-    }
+    Money::new(currency, minor_units)
 }
 
 const fn usd(input: u64, cached_input: u64, output: u64) -> TokenPrices {
-    TokenPrices {
-        input: money(Currency::Usd, input),
-        cached_input: money(Currency::Usd, cached_input),
-        output: money(Currency::Usd, output),
-    }
+    TokenPrices::new(
+        money(Currency::Usd, input),
+        money(Currency::Usd, cached_input),
+        money(Currency::Usd, output),
+    )
 }
 
 const fn cny(input: u64, cached_input: u64, output: u64) -> TokenPrices {
-    TokenPrices {
-        input: money(Currency::Cny, input),
-        cached_input: money(Currency::Cny, cached_input),
-        output: money(Currency::Cny, output),
-    }
+    TokenPrices::new(
+        money(Currency::Cny, input),
+        money(Currency::Cny, cached_input),
+        money(Currency::Cny, output),
+    )
 }
 
 fn pct(value: u64) -> ChangeThreshold {
@@ -276,11 +273,11 @@ fn table_zero_prices_zero_previous_currency_and_order() {
     let base = usd(100, 200, 300);
     let (m, f) = (MappingStatus::Mapped, MappingStatus::Failed);
     let (inp, cad, out) = (PriceKind::Input, PriceKind::CachedInput, PriceKind::Output);
-    let mixed_prev = TokenPrices {
-        input: money(Currency::Cny, 100),
-        cached_input: money(Currency::Usd, 0),
-        output: money(Currency::Usd, 100),
-    };
+    let mixed_prev = TokenPrices::new(
+        money(Currency::Cny, 100),
+        money(Currency::Usd, 0),
+        money(Currency::Usd, 100),
+    );
 
     let cases = [
         block(
@@ -503,6 +500,13 @@ fn block_reason_codes_are_stable() {
         (BlockReason::FetchFailed, "fetch_failed"),
         (BlockReason::MappingFailed, "mapping_failed"),
         (BlockReason::MissingPrice, "missing_price"),
+        (
+            BlockReason::UnsupportedCurrency {
+                kind: inp,
+                currency: Currency::Usd,
+            },
+            "unsupported_currency:input",
+        ),
         (zp(inp), "zero_price:input"),
         (zp(cad), "zero_price:cached_input"),
         (zp(out), "zero_price:output"),

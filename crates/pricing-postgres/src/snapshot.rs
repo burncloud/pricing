@@ -108,10 +108,7 @@ impl Pricing for SellingSnapshot {
             .ok_or(SnapshotPriceError::Overflow)?;
         let units = u64::try_from(total.div_ceil(TOKENS_PER_PRICE_UNIT))
             .map_err(|_| SnapshotPriceError::Overflow)?;
-        Ok(Money {
-            currency: Currency::Usd,
-            minor_units: units,
-        })
+        Ok(Money::new(Currency::Usd, units))
     }
 }
 

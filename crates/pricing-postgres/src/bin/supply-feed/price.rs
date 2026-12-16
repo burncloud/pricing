@@ -24,14 +24,8 @@ fn prices(
         pricing_postgres::selling_prices(official, discount, discount).map_err(|_| Error::Price)?;
     let sale = pricing_postgres::selling_prices(
         cost,
-        DiscountRatio {
-            numerator: 105,
-            denominator: 100,
-        },
-        DiscountRatio {
-            numerator: 1,
-            denominator: 1,
-        },
+        DiscountRatio::new(105, 100),
+        DiscountRatio::new(1, 1),
     )
     .map_err(|_| Error::Price)?;
     Ok((cost, sale))
@@ -126,13 +120,7 @@ async fn terms(
           AND ('feed:'||encode(f.document_sha256,'hex'))=$2)")
         .bind(channel).bind(&id).fetch_one(db).await?;
     check(valid_terms(authorized, n, d), Error::Price)?;
-    Ok((
-        id,
-        DiscountRatio {
-            numerator: n.cast_unsigned(),
-            denominator: d.cast_unsigned(),
-        },
-    ))
+    Ok((id, DiscountRatio::new(n.cast_unsigned(), d.cast_unsigned())))
 }
 
 async fn current(
@@ -148,15 +136,8 @@ async fn current(
         return Ok(None);
     };
     check(previous_sale(&currency, at, now), Error::Conflict)?;
-    let m = |n: i64| Money {
-        currency: Currency::Usd,
-        minor_units: n.cast_unsigned(),
-    };
-    Ok(Some(TokenPrices {
-        input: m(i),
-        cached_input: m(c),
-        output: m(o),
-    }))
+    let m = |n: i64| Money::new(Currency::Usd, n.cast_unsigned());
+    Ok(Some(TokenPrices::new(m(i), m(c), m(o))))
 }
 
 pub(super) async fn offer(
@@ -306,34 +287,12 @@ mod tests {
     }
     #[test]
     fn t0045_actual_channel_cost_plus_five_percent() {
-        let money = |n| Money {
-            currency: Currency::Usd,
-            minor_units: n,
-        };
-        let base = TokenPrices {
-            input: money(125),
-            cached_input: money(0),
-            output: money(250),
-        };
-        assert!(prices(
-            TokenPrices {
-                cached_input: money(126),
-                ..base
-            },
-            DiscountRatio {
-                numerator: 4,
-                denominator: 5
-            },
-        )
-        .is_err());
-        let (cost, sale) = prices(
-            base,
-            DiscountRatio {
-                numerator: 4,
-                denominator: 5,
-            },
-        )
-        .unwrap();
+        let money = |n| Money::new(Currency::Usd, n);
+        let base = TokenPrices::new(money(125), money(0), money(250));
+        let mut excess = base;
+        excess.cached_input = money(126);
+        assert!(prices(excess, DiscountRatio::new(4, 5),).is_err());
+        let (cost, sale) = prices(base, DiscountRatio::new(4, 5)).unwrap();
         assert_eq!(units(cost).unwrap(), [100, 0, 200]);
         assert_eq!(units(sale).unwrap(), [105, 0, 210]);
     }

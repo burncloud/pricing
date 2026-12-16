@@ -34,6 +34,12 @@ pub enum StoreError {
     Migrate(#[source] Box<sqlx::migrate::MigrateError>),
     #[error("版本 ID 是保留标识")]
     ReservedId,
+    /// 未知币种无法写入，保留传入值。
+    #[error("不支持的币种：{0:?}")]
+    UnsupportedCurrency(kernel::model::Currency),
+    /// 未知折扣范围无法查询或写入，保留传入值。
+    #[error("不支持的折扣范围：{0:?}")]
+    UnsupportedScope(billing::model::DiscountScope),
 }
 
 /// 生成候选售价失败。
