@@ -10,7 +10,7 @@ use sqlx::{PgConnection, PgPool};
 use super::wire::{Catalog, Discount, Document, Payload, Verified};
 use super::{check, Error};
 
-async fn clock(db: &mut PgConnection, doc: &Document) -> Result<i64, Error> {
+pub(super) async fn clock(db: &mut PgConnection, doc: &Document) -> Result<i64, Error> {
     let now: i64 =
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(db)
@@ -37,6 +37,7 @@ fn validity_window_is_half_open() {
 async fn replay(db: &mut PgConnection, update: &Verified) -> Result<bool, Error> {
     let doc = &update.document;
     let (stream, scope) = doc.payload.stream();
+    let stream = if stream == "qiniu" { "catalog" } else { stream };
     let account: Vec<u8> = sqlx::query_scalar(
         "SELECT sha256(convert_to(account,'UTF8')) FROM channel_registry WHERE id=$1 FOR UPDATE",
     )
@@ -70,6 +71,7 @@ async fn replay(db: &mut PgConnection, update: &Verified) -> Result<bool, Error>
 pub(super) async fn apply(pool: &PgPool, update: Verified) -> Result<serde_json::Value, Error> {
     let doc = &update.document;
     let (stream, scope) = doc.payload.stream();
+    let stream = if stream == "qiniu" { "catalog" } else { stream };
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .execute(&mut *tx)
@@ -80,24 +82,53 @@ pub(super) async fn apply(pool: &PgPool, update: Verified) -> Result<serde_json:
     let duplicate = replay(&mut tx, &update).await?;
     let now = clock(&mut tx, doc).await?;
     let mut changed = 0;
+    let mut result = serde_json::Value::Null;
+    if let (true, Payload::Catalog(batch)) = (duplicate, &doc.payload) {
+        rebind_legacy(&mut tx, doc, batch).await?;
+    }
     if !duplicate {
         changed = match &doc.payload {
-            Payload::Catalog(batch) => catalog(&mut tx, doc, batch, &update.account).await?,
+            Payload::Catalog(batch) => {
+                let managed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM catalog_feed_channels f WHERE f.channel=$1 AND NOT EXISTS(
+                    SELECT FROM pricing_feed_history h WHERE h.channel=$1 AND h.stream='catalog'
+                    AND h.revision=f.revision AND h.direct_catalog)
+                    AND NOT EXISTS(SELECT FROM pricing_feed_legacy_direct d WHERE d.channel=$1
+                    AND d.revision=f.revision))",
+                )
+                .bind(&doc.channel)
+                .fetch_one(&mut *tx)
+                .await?;
+                check(!managed, Error::Auth)?;
+                catalog(&mut tx, doc, batch, &update.account).await?
+            }
+            Payload::Qiniu(_) => {
+                let batch = update.routes.as_ref().ok_or(Error::Input)?;
+                catalog(&mut tx, doc, batch, &update.account).await?
+            }
+            Payload::Openai(input) => {
+                let (state, value) = super::price::offer(&mut tx, &update, input).await?;
+                result = value;
+                state
+            }
+            Payload::Review(input) => super::price::review(&mut tx, &update, input).await?,
             Payload::Discount(terms) => discount(&mut tx, doc, terms, &update.digest, now).await?,
         };
         let writes=sqlx::query("INSERT INTO pricing_feed_history
-            (channel,stream,scope_model,revision,source,account_sha256,document_sha256,issued_ms,received_ms,changed)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
+            (channel,stream,scope_model,revision,source,account_sha256,document_sha256,issued_ms,received_ms,changed,direct_catalog)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
             .bind(&doc.channel).bind(stream).bind(scope).bind(doc.revision).bind(&doc.source)
-            .bind(&update.account).bind(&update.digest).bind(doc.issued_ms).bind(now).bind(changed)
+            .bind(&update.account).bind(&update.digest).bind(doc.issued_ms).bind(now).bind(changed).bind(matches!(&doc.payload,Payload::Catalog(_)))
             .execute(&mut *tx).await?;
         check(writes.rows_affected() == 1, Error::Database)?;
     }
     clock(&mut tx, doc).await?;
     tx.commit().await?;
-    Ok(
-        serde_json::json!({"stream":stream,"revision":doc.revision,"replay":duplicate,"changed":changed}),
-    )
+    let mut out = serde_json::json!({"stream":stream,"revision":doc.revision,"replay":duplicate,"changed":changed});
+    if !result.is_null() {
+        out["result"] = result;
+    }
+    Ok(out)
 }
 
 async fn discount(
@@ -201,6 +232,7 @@ async fn catalog(
         .bind(REASON_DELISTED)
         .fetch_one(&mut *db)
         .await?;
+    bind_names(db, doc, batch).await?;
     let rows: Vec<(String, i64)> = sqlx::query_as(
         "SELECT model,max_output_tokens FROM catalog WHERE channel=$1 AND status='listed'",
     )
@@ -239,3 +271,73 @@ const APPLY_CATALOG: &str = r#"WITH incoming AS (
 )
 SELECT CASE WHEN count(*)=(SELECT count(*) FROM changes) THEN count(*) ELSE -1 END FROM logged
 "#;
+
+async fn rebind_legacy(
+    db: &mut PgConnection,
+    doc: &Document,
+    batch: &Catalog,
+) -> Result<(), Error> {
+    let pending = sqlx::query(
+        "UPDATE pricing_feed_legacy_direct SET rebound=true
+        WHERE channel=$1 AND revision=$2 AND NOT rebound",
+    )
+    .bind(&doc.channel)
+    .bind(doc.revision)
+    .execute(&mut *db)
+    .await?;
+    if pending.rows_affected() == 0 {
+        return Ok(());
+    }
+    sqlx::query("LOCK TABLE catalog IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *db)
+        .await?;
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT model,max_output_tokens FROM catalog WHERE channel=$1 AND status='listed'",
+    )
+    .bind(&doc.channel)
+    .fetch_all(&mut *db)
+    .await?;
+    let signed: BTreeMap<_, _> = batch
+        .pages
+        .iter()
+        .flat_map(|p| &p.routes)
+        .map(|r| (&r.model, r.max_output_tokens))
+        .collect();
+    check(
+        rows.iter().all(|(m, n)| signed.get(m) == Some(n)),
+        Error::Conflict,
+    )?;
+    bind_names(db, doc, batch).await
+}
+
+async fn bind_names(db: &mut PgConnection, doc: &Document, batch: &Catalog) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO catalog_feed_channels(channel,revision) VALUES ($1,$2)
+           ON CONFLICT(channel) DO UPDATE SET revision=excluded.revision",
+    )
+    .bind(&doc.channel)
+    .bind(doc.revision)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query("DELETE FROM catalog_feed_names WHERE channel=$1")
+        .bind(&doc.channel)
+        .execute(&mut *db)
+        .await?;
+    let (models, names): (Vec<_>, Vec<_>) = batch
+        .pages
+        .iter()
+        .flat_map(|page| &page.routes)
+        .map(|r| (r.model.as_str(), r.upstream.as_str()))
+        .unzip();
+    let count = models.len();
+    let written = sqlx::query(
+        "INSERT INTO catalog_feed_names(channel,model,upstream)
+             SELECT $1,x,y FROM unnest($2::text[],$3::text[]) AS names(x,y)",
+    )
+    .bind(&doc.channel)
+    .bind(models)
+    .bind(names)
+    .execute(db)
+    .await?;
+    check(written.rows_affected() == count as u64, Error::Database)
+}

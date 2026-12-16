@@ -769,6 +769,8 @@ dependencies = [
  "hmac",
  "kernel",
  "pricing-guard",
+ "pricing-openai",
+ "pricing-qiniu",
  "serde",
  "serde_json",
  "sha2",

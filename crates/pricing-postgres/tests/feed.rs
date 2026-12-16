@@ -267,3 +267,163 @@ fn catalog_requires_active_priced_routes_and_records_real_changes() {
         assert!(f.send(&f.doc(3, &empty), "").unwrap_err().contains("输入"));
     });
 }
+
+fn offer(at: i64, input: u32) -> Value {
+    let page = format!(
+        "Flagship models\nPrices per 1M tokens.\nStandard\n### Standard pricing data\n\n\
+        | Model | Input | Output | Cached input |\n| --- | --- | --- | --- |\n\
+        | gpt-4o | ${input} | $10 | $1 |\n\nBatch\n"
+    );
+    json!({"openai":{"model":"gpt-4o","effective_ms":at,"url":pricing_openai::OPENAI_PRICING_URL,"markdown":page}})
+}
+
+#[test]
+fn signed_offers_publish_then_require_an_independent_decision() {
+    execute(async |f| {
+        let model = "gpt-4o";
+        let send = |rev, payload| f.send(&f.doc(rev, &payload), model);
+        f.sql("CREATE FUNCTION verify_rate_lock() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+              IF NOT EXISTS(SELECT FROM pg_locks WHERE pid=pg_backend_pid() AND mode='ShareLock'
+                  AND relation='discount_versions'::regclass) THEN RAISE EXCEPTION 'missing discount lock'; END IF;
+              RETURN NEW;
+            END $$;
+            CREATE TRIGGER verify_rate_lock BEFORE INSERT ON official_price_versions
+                FOR EACH ROW EXECUTE FUNCTION verify_rate_lock()").await;
+        f.send(&f.doc(1, &discount(0, 2)), "").unwrap();
+        assert!(send(1, offer(1, 2)).unwrap_err().contains("渠道售价"));
+        f.send(&f.doc(2, &discount(1, 2)), "").unwrap();
+        assert!(send(1, offer(0, 2)).unwrap_err().contains("输入"));
+        let mut incomplete = offer(1, 2);
+        incomplete["openai"]["markdown"] = json!(incomplete["openai"]["markdown"]
+            .as_str()
+            .unwrap()
+            .replace("Batch", ""));
+        assert!(send(1, incomplete).unwrap_err().contains("输入"));
+        assert_eq!(
+            send(1, offer(1, 2)).unwrap()["result"]["state"],
+            "published"
+        );
+        assert!(send(2, offer(1, 3)).unwrap_err().contains("冲突"));
+        let pending = send(2, offer(2, 8)).unwrap();
+        let id = &pending["result"]["proposal"];
+        assert_eq!(pending["result"]["state"], "pending");
+        let empty = json!({"review":{"model":model,"proposal":"","approve":true}});
+        assert!(send(1, empty).unwrap_err().contains("输入"));
+        let review = |rev, actor, approve| {
+            let mut doc = f.doc(
+                rev,
+                &json!({"review":{"model":model,"proposal":id,"approve":approve}}),
+            );
+            doc["source"] = json!(actor);
+            f.send(&doc, model)
+        };
+        assert!(review(1, "supplier", true).is_err());
+        assert_eq!(review(1, "operator", true).unwrap()["changed"], 1);
+        assert!(review(2, "operator", false).is_err());
+        assert_eq!(review(2, "operator", true).unwrap()["changed"], 0);
+        f.sql("CREATE VIEW holds AS SELECT 'user' AS account,'req' AS request,'k' AS hold_key,'settled' AS state;
+            CREATE VIEW entries AS SELECT 'user' AS account_id,'req' AS reference,'k' AS entry_key,
+               'request' AS reference_kind,'held' AS account_kind,'debit' AS direction,'usd' AS currency,1 AS basis_id;
+            CREATE VIEW settlement_bases AS SELECT 1 AS id,channel,model,effective_at AS at,id AS price_version,
+               cost_input_minor AS cost_input,cost_cached_input_minor AS cost_cached_input,cost_output_minor AS cost_output,
+               input_minor AS selling_input,cached_input_minor AS selling_cached_input,output_minor AS selling_output
+               FROM selling_price_versions ORDER BY effective_at DESC LIMIT 1").await;
+        let trace = |who| {
+            f.run(
+                "--trace",
+                json!({"account":who,"request":"req"})
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        let lookup = |time| {
+            f.run(
+                "--at",
+                json!({"channel":"c","model":model,"platform":"openai","at":time})
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        let bill = trace("user").unwrap();
+        assert_eq!(&bill["sale_id"], id);
+        assert_eq!(
+            bill["prices"],
+            json!([4_200_000_000_i64, 525_000_000_i64, 5_250_000_000_i64])
+        );
+        assert_eq!(lookup(bill["at"].clone()).unwrap(), bill);
+        assert!(trace("").unwrap_err().contains("输入"));
+        assert!(lookup(json!(-1)).unwrap_err().contains("输入"));
+    });
+}
+
+#[test]
+fn replay_restores_legacy_names_and_watch_applies_bound_discovery() {
+    use std::io::{BufRead, BufReader};
+    execute(async |mut f| {
+        f.sql(
+            "INSERT INTO selling_price_versions VALUES
+              ('a','c','a','USD',10,'USD',1,'USD',20,1,'o','d','USD',1,1,1)",
+        )
+        .await;
+        let doc = f.doc(1, &listing(&["a"]));
+        f.send(&doc, "").unwrap();
+        f.sql(
+            "INSERT INTO pricing_feed_legacy_direct(channel,revision) VALUES('c',1);
+             DELETE FROM catalog_feed_names",
+        )
+        .await;
+        assert_eq!(f.send(&doc, "").unwrap()["replay"], true);
+        let name = || {
+            sqlx::query_scalar::<_, String>("SELECT upstream FROM catalog_feed_names")
+                .fetch_one(&f.pool)
+        };
+        assert_eq!(name().await.unwrap(), "a");
+        f.issued = sqlx::query_scalar("SELECT max(updated_at) FROM catalog")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        let feed = |limit, success| {
+            let raw = json!({"object":"list","data":[{"object":"model","id":"alias","created":1,
+                "owned_by":"system","context_length":99,"service_status":"available","max_tokens":limit}]});
+            let snapshot = json!({"qiniu":{"raw":raw.to_string(),"total":1,"success":success,"complete":true}});
+            f.sign(&f.doc(2, &snapshot), "", &[11; 32])
+        };
+        let policy = f.path.to_str().unwrap();
+        let bind = |data: Vec<u8>, alias: &str| {
+            let mut p: Value = serde_json::from_slice(&std::fs::read(policy).unwrap()).unwrap();
+            p["mappings"] =
+                json!([{"model":"a","upstream":"alias"},{"model":alias,"upstream":"other"}]);
+            std::fs::write(policy, p.to_string()).unwrap();
+            data
+        };
+        assert!(f.run(policy, &bind(feed(1, false), "b")).is_err());
+        assert!(f
+            .run(policy, &bind(feed(0, true), "b"))
+            .unwrap_err()
+            .contains("输入"));
+        assert!(f.run(policy, &bind(feed(1, true), "a")).is_err());
+        let file = f.path.with_extension("signed");
+        std::fs::File::create_new(&file)
+            .unwrap()
+            .write_all(&bind(feed(5, true), "b"))
+            .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_supply-feed"))
+            .env("DATABASE_URL", &f.url)
+            .args(["--watch", policy])
+            .arg(&file)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(BufReader::new(stdout).lines().next()).unwrap());
+        let line = rx.recv_timeout(std::time::Duration::from_secs(15));
+        let _ = child.kill();
+        child.wait().unwrap();
+        std::fs::remove_file(file).unwrap();
+        let tick: Value = serde_json::from_str(&line.unwrap().unwrap().unwrap()).unwrap();
+        assert_eq!(tick["stream"], "catalog");
+        assert_eq!(name().await.unwrap(), "alias");
+    });
+}
