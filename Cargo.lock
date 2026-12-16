@@ -765,8 +765,13 @@ name = "pricing-postgres"
 version = "0.3.0"
 dependencies = [
  "billing",
+ "hex",
+ "hmac",
  "kernel",
  "pricing-guard",
+ "serde",
+ "serde_json",
+ "sha2",
  "sqlx",
  "thiserror",
  "tokio",
