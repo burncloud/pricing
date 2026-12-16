@@ -339,6 +339,13 @@ fn official_price_sink_bridges_price_versions_and_rejects_lossy_categories() -> 
     })
 }
 #[test]
+fn lossy_price_error_discriminants_remain_stable() {
+    assert_eq!(LossyPriceError::UnsupportedCategories as isize, 0);
+    assert_eq!(LossyPriceError::MixedCurrency as isize, 1);
+    assert_eq!(LossyPriceError::UnsupportedCurrency as isize, 2);
+}
+
+#[test]
 fn sink_preserves_duplicate_error_and_checks_currency_before_eliding_missing_cache() -> TestResult {
     run(async {
         let origin = VersionOrigin::new("openai-pricing-md".to_owned());

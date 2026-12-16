@@ -30,8 +30,8 @@ pub enum CalcError {
     #[error("售价低于进价")]
     BelowCost,
     /// 不支持的官网价币种。
-    #[error("不支持的官网价币种：{0:?}")]
-    UnsupportedCurrency(Currency),
+    #[error("不支持的官网价币种")]
+    UnsupportedCurrency,
 }
 
 /// 售价 = 官网 token 单价 × 渠道售价系数；进价 = 官网单价 × 渠道折扣；售价低于进价拒绝。
@@ -60,7 +60,7 @@ pub fn selling_prices(
     for price in [official.input, official.cached_input, official.output] {
         match price.currency {
             Currency::Usd | Currency::Cny => {}
-            other => return Err(CalcError::UnsupportedCurrency(other)),
+            _ => return Err(CalcError::UnsupportedCurrency),
         }
     }
     let currency = official.input.currency;
@@ -147,6 +147,17 @@ mod tests {
 
     const fn ratio(numerator: u64, denominator: u64) -> DiscountRatio {
         DiscountRatio::new(numerator, denominator)
+    }
+
+    #[test]
+    fn calc_error_discriminants_remain_stable() {
+        assert_eq!(CalcError::ZeroDenominator as isize, 0);
+        assert_eq!(CalcError::ZeroNumerator as isize, 1);
+        assert_eq!(CalcError::ZeroSellingPrice as isize, 2);
+        assert_eq!(CalcError::MixedCurrency as isize, 3);
+        assert_eq!(CalcError::Overflow as isize, 4);
+        assert_eq!(CalcError::BelowCost as isize, 5);
+        assert_eq!(CalcError::UnsupportedCurrency as isize, 6);
     }
 
     #[test]

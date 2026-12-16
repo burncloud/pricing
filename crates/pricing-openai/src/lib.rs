@@ -90,14 +90,14 @@ pub enum LossyPriceError {
     #[error("同一模型各单价类别的币种不一致")]
     MixedCurrency,
     /// 单价含未知币种。
-    #[error("不支持的单价币种：{0:?}")]
-    UnsupportedCurrency(Currency),
+    #[error("不支持的单价币种")]
+    UnsupportedCurrency,
 }
 fn validate_currencies(prices: TokenPrices) -> Result<(), LossyPriceError> {
     for price in [prices.input, prices.cached_input, prices.output] {
         match price.currency {
             Currency::Usd | Currency::Cny => {}
-            other => return Err(LossyPriceError::UnsupportedCurrency(other)),
+            _ => return Err(LossyPriceError::UnsupportedCurrency),
         }
     }
     let currency = prices.input.currency;
