@@ -456,3 +456,40 @@ fn parser_checks_separators_section_order_batch_guard_and_exact_line_numbers() -
     );
     Ok(())
 }
+
+#[test]
+fn standard_ends_only_at_verified_new_document_boundary() -> TestResult {
+    let note = r#"<a id="background-completion-windows"></a>"#;
+    let current = format!(
+        "{FIXTURE}\n{note}\n\nContext policy.\nFast\n### Fast pricing data\n| Model | Input |"
+    );
+    assert_eq!(
+        parse_official_pricing(&current)?,
+        parse_official_pricing(FIXTURE)?
+    );
+    for bad in [
+        current.replace("Fast\n", "Other\n"),
+        current.replace("Context policy.", "| unexpected |"),
+        current.replace(note, "<a id='anything'></a>"),
+        format!("{FIXTURE}\n{note}\n"),
+        format!("{HEAD}| model | $1 | $2 | - |\n\n{note}\nFast\n### Fast pricing data\n"),
+    ] {
+        assert!(parse_official_pricing(&bad).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn unexpected_sections_before_fast_pricing_report_the_exact_source_line() {
+    let prefix = format!("{FIXTURE}\n<a id=\"background-completion-windows\"></a>\n\nFast\n");
+    for row in ["# Other", "<aside>", "Prices per 1K tokens.", "| heading |"] {
+        let doc = format!("{prefix}  {row}  \n### Fast pricing data\n");
+        assert_eq!(
+            parse_official_pricing(&doc),
+            Err(ParseError::UnexpectedLine(
+                prefix.lines().count() + 1,
+                row.to_owned()
+            ))
+        );
+    }
+}
