@@ -2869,7 +2869,6 @@ fn snapshot_prices_match_the_known_vectors() -> TestResult {
 
 #[test]
 fn t06_ten_thousand_microcharges_keep_nano_usd_precision() -> TestResult {
-    // Synthetic USD per million tokens. Distinct costs catch accidental billing at cost.
     let official = prices(Currency::Usd, 100_000_000, 0, 200_000_000);
     let discount = ratio(4, 5);
     let retail = crate::selling_prices(official, ratio(1, 1), discount)?;
@@ -2891,7 +2890,6 @@ fn t06_ten_thousand_microcharges_keep_nano_usd_precision() -> TestResult {
         assert_eq!(charge, Money::new(Currency::Usd, 200_000), "request {n}");
         total = total.checked_add(charge.minor_units).expect("USD total");
     }
-    // USD 2.00, cross-checked against a single quote for the full volume.
     assert_eq!(total, 2_000_000_000);
     let aggregate = usage("t06-text", 10_000_000, 0, 5_000_000);
     assert_eq!(
