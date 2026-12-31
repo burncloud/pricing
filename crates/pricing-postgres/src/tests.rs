@@ -2868,6 +2868,40 @@ fn snapshot_prices_match_the_known_vectors() -> TestResult {
 }
 
 #[test]
+fn t06_ten_thousand_microcharges_keep_nano_usd_precision() -> TestResult {
+    // Synthetic USD per million tokens. Distinct costs catch accidental billing at cost.
+    let official = prices(Currency::Usd, 100_000_000, 0, 200_000_000);
+    let discount = ratio(4, 5);
+    let retail = crate::selling_prices(official, ratio(1, 1), discount)?;
+    let mut version = selling("t06-synthetic", 100, retail);
+    version.model = mid("t06-text");
+    version.channel = channel_id("t06-controlled");
+    version.cost = crate::calc::cost_prices(official, discount)?;
+    let snapshot = SellingSnapshot::new(version)?;
+    assert_eq!(snapshot.version().selling, official);
+    assert_eq!(
+        snapshot.version().cost,
+        prices(Currency::Usd, 80_000_000, 0, 160_000_000)
+    );
+
+    let request = usage("t06-text", 1_000, 0, 500);
+    let mut total = 0_u64;
+    for n in 1..=10_000 {
+        let charge = snapshot.price(&request)?;
+        assert_eq!(charge, Money::new(Currency::Usd, 200_000), "request {n}");
+        total = total.checked_add(charge.minor_units).expect("USD total");
+    }
+    // USD 2.00, cross-checked against a single quote for the full volume.
+    assert_eq!(total, 2_000_000_000);
+    let aggregate = usage("t06-text", 10_000_000, 0, 5_000_000);
+    assert_eq!(
+        snapshot.price(&aggregate)?,
+        Money::new(Currency::Usd, total)
+    );
+    Ok(())
+}
+
+#[test]
 fn snapshot_without_a_cache_price_bills_cached_tokens_at_the_input_price() -> TestResult {
     let without = snap(prices(Currency::Usd, 150_000_000, 0, 600_000_000))?;
     let with = snap(prices(Currency::Usd, 150_000_000, 150_000_000, 600_000_000))?;
